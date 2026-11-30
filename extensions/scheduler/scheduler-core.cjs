@@ -49,7 +49,7 @@ function normalizeRunHistory(value) {
 		const clean = { attemptId: entry.attemptId, startedAt: new Date(entry.startedAt).toISOString(), completedAt: new Date(entry.completedAt).toISOString(), durationMs: entry.durationMs, outcome };
 		if (typeof entry.wakeReason === "string") clean.wakeReason = entry.wakeReason.slice(0, 120);
 		if (outcome.status === "interrupted" && typeof entry.ownerSessionFile === "string" && entry.ownerSessionFile) clean.ownerSessionFile = entry.ownerSessionFile;
-		if (["delivered", "pending", "dispatching", "suppressed", "failed", "no-followup", "session-suppressed", "not-requested"].includes(entry.wakeDisposition)) clean.wakeDisposition = entry.wakeDisposition;
+		if (["delivered", "notified", "pending", "dispatching", "suppressed", "failed", "no-followup", "session-suppressed", "not-requested"].includes(entry.wakeDisposition)) clean.wakeDisposition = entry.wakeDisposition;
 		if (typeof entry.wakeError === "string") clean.wakeError = entry.wakeError.slice(0, 1000);
 		valid.set(clean.attemptId, clean);
 	}
@@ -1004,13 +1004,12 @@ function recoverInterruptedTasks(tasks, nowValue = new Date(), options = {}) {
 		const attemptId = task.runAttemptId ?? task.runOwner?.attemptId ?? (task.startedAt ? `legacy-${task.startedAt}` : undefined);
 		const superseded = task.runOwner?.executionRevision !== undefined
 			&& task.runOwner.executionRevision !== (task.executionRevision ?? null);
-		const wakeRequested = !superseded && task.action === "shell" && task.type === "once" && attemptId && task.startedAt
-			&& typeof task.runOwner?.sessionFile === "string" && task.runOwner.sessionFile
-			&& shouldWakeForInterruptedShell(task);
+		const noticePending = !superseded && task.action === "shell" && task.type === "once" && attemptId && task.startedAt
+			&& typeof task.runOwner?.sessionFile === "string" && task.runOwner.sessionFile;
 		task.lastError = error.message;
 		finishTaskAfterRun(task, now, false, {
 			attemptId, executionRevision: task.executionRevision, error: error.message, interrupted: true, superseded,
-			wakeReason: "interrupted", wakeDisposition: wakeRequested ? "pending" : "not-requested",
+			wakeReason: "interrupted", wakeDisposition: noticePending ? "pending" : "not-requested",
 		});
 	}
 	return interrupted;
