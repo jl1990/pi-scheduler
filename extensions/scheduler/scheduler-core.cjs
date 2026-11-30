@@ -48,7 +48,8 @@ function normalizeRunHistory(value) {
 		if (typeof entry.outcome.error === "string") outcome.error = entry.outcome.error.slice(0, 1000);
 		const clean = { attemptId: entry.attemptId, startedAt: new Date(entry.startedAt).toISOString(), completedAt: new Date(entry.completedAt).toISOString(), durationMs: entry.durationMs, outcome };
 		if (typeof entry.wakeReason === "string") clean.wakeReason = entry.wakeReason.slice(0, 120);
-		if (["delivered", "pending", "suppressed", "failed", "no-followup", "session-suppressed", "not-requested"].includes(entry.wakeDisposition)) clean.wakeDisposition = entry.wakeDisposition;
+		if (outcome.status === "interrupted" && typeof entry.ownerSessionFile === "string" && entry.ownerSessionFile) clean.ownerSessionFile = entry.ownerSessionFile;
+		if (["delivered", "notified", "pending", "dispatching", "suppressed", "failed", "no-followup", "session-suppressed", "not-requested"].includes(entry.wakeDisposition)) clean.wakeDisposition = entry.wakeDisposition;
 		if (typeof entry.wakeError === "string") clean.wakeError = entry.wakeError.slice(0, 1000);
 		valid.set(clean.attemptId, clean);
 	}
@@ -64,6 +65,7 @@ function appendRunHistory(task, now, result = {}, status) {
 		attemptId, startedAt: task.startedAt, completedAt: now.toISOString(),
 		durationMs: Math.max(0, now.getTime() - Date.parse(task.startedAt)),
 		outcome: { status, exitCode: result?.code, killed: result?.killed, error: result?.error },
+		ownerSessionFile: status === "interrupted" ? task.runOwner?.sessionFile : undefined,
 		wakeReason: result?.wakeReason, wakeDisposition: result?.wakeDisposition, wakeError: result?.wakeError,
 	};
 	task.history = normalizeRunHistory([...history, entry]);
@@ -868,7 +870,7 @@ function markScheduledTaskRunning(tasks, idOrPrefix, nowValue = new Date(), opti
 	task.status = "running";
 	task.lastStatus = "running";
 	task.startedAt = now.toISOString();
-	if (options.runOwner) task.runOwner = { ...options.runOwner, startedAt: now.toISOString() };
+	if (options.runOwner) task.runOwner = { ...options.runOwner, startedAt: now.toISOString(), executionRevision: task.executionRevision ?? null };
 	task.runAttemptId = options.runOwner?.attemptId ?? randomUUID();
 	return task;
 }
@@ -973,27 +975,42 @@ function markScheduledTaskFailed(tasks, idOrPrefix, nowValue = new Date(), error
 	return finishTaskAfterRun(task, asDate(nowValue), false, { error: task.lastError, superseded: options.superseded === true, interrupted: task.interruptedRun, wakeReason: task.interruptedRun ? "interrupted" : "execution-error", wakeDisposition: "not-requested" });
 }
 
+function hasUnfinishedAttempt(task) {
+	return task.status === "running" || (task.status === "cancelled" && Boolean(task.runOwner));
+}
+
 function recoverInterruptedTasks(tasks, nowValue = new Date(), options = {}) {
 	const now = asDate(nowValue);
 	const interrupted = tasks.filter(
-		(task) => task.status === "running" && !options.isOwnerActive?.(task.runOwner),
+		(task) => hasUnfinishedAttempt(task) && !options.isOwnerActive?.(task.runOwner),
 	);
 	for (const task of interrupted) {
 		const error = new Error("Scheduled task was interrupted before completion");
-		if (task.enabled === false) {
-			// Preserve an external disable decision while clearing the abandoned run.
-			task.status = "pending";
-			task.lastStatus = "error";
-			task.lastError = error.message;
-			task.nextRun = undefined;
-			appendRunHistory(task, now, {error: error.message, wakeReason: "interrupted", wakeDisposition: "not-requested"}, "interrupted");
+		if (task.enabled === false || task.status === "cancelled") {
+			// Preserve an external cancellation or disable while clearing the abandoned run.
+			const cancelled = task.status === "cancelled";
+			if (!cancelled) {
+				task.status = "pending";
+				task.lastStatus = "error";
+				task.lastError = error.message;
+				task.nextRun = undefined;
+			}
+			appendRunHistory(task, now, {error: error.message, wakeReason: "interrupted", wakeDisposition: "not-requested"}, cancelled ? "cancelled" : "interrupted");
 			delete task.runOwner;
 			delete task.startedAt;
 			delete task.runAttemptId;
 			continue;
 		}
-		task.interruptedRun = true;
-		markScheduledTaskFailed(tasks, task.id, now, error);
+		const attemptId = task.runAttemptId ?? task.runOwner?.attemptId ?? (task.startedAt ? `legacy-${task.startedAt}` : undefined);
+		const superseded = task.runOwner?.executionRevision !== undefined
+			&& task.runOwner.executionRevision !== (task.executionRevision ?? null);
+		const noticePending = !superseded && task.action === "shell" && task.type === "once" && attemptId && task.startedAt
+			&& typeof task.runOwner?.sessionFile === "string" && task.runOwner.sessionFile;
+		task.lastError = error.message;
+		finishTaskAfterRun(task, now, false, {
+			attemptId, executionRevision: task.executionRevision, error: error.message, interrupted: true, superseded,
+			wakeReason: "interrupted", wakeDisposition: noticePending ? "pending" : "not-requested",
+		});
 	}
 	return interrupted;
 }
@@ -1038,6 +1055,11 @@ function shouldWakeForShellResult(task, result) {
 		return changed;
 	}
 	return false;
+}
+
+function shouldWakeForInterruptedShell(task) {
+	// No command result was obtained; in particular this cannot establish a change.
+	return task.wakeOn !== "change" && shouldWakeForShellResult(task, { ok: false });
 }
 
 function selectShellFollowUpPrompt(task, result) {
@@ -1152,6 +1174,7 @@ module.exports = {
 	dueTasks,
 	parseCatchUpOptions,
 	selectCatchUpCronTasks,
+	hasUnfinishedAttempt,
 	recoverInterruptedTasks,
 	shellResultFingerprint,
 	cancelScheduledTask,
@@ -1164,6 +1187,7 @@ module.exports = {
 	markScheduledTaskFired,
 	markScheduledTaskFailed,
 	shouldWakeForShellResult,
+	shouldWakeForInterruptedShell,
 	selectShellFollowUpPrompt,
 	formatAbsoluteTime,
 	formatRelativeTime,
