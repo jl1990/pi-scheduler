@@ -22,7 +22,7 @@ function installedPiPackage() {
 	throw new Error(`Could not locate Pi coding-agent package from ${bin}`);
 }
 
-async function startLivePi() {
+async function startLivePi({ beforeBind, persistent = false } = {}) {
 	const codingAgent = process.env.PI_SCHEDULER_PI_PACKAGE || installedPiPackage();
 	const sdk = await import(pathToFileURL(path.join(codingAgent, "dist/index.js")));
 	const requireFromPi = createRequire(path.join(codingAgent, "package.json"));
@@ -62,9 +62,10 @@ async function startLivePi() {
 		agentDir,
 		noTools: "all",
 		resourceLoader: loader,
-		sessionManager: sdk.SessionManager.inMemory(cwd),
+		sessionManager: persistent ? sdk.SessionManager.create(cwd, agentDir) : sdk.SessionManager.inMemory(cwd),
 	});
 	session = created.session;
+	await beforeBind?.({ session, stateFile, cwd });
 	await session.bindExtensions({});
 	const runner = session.extensionRunner;
 	const tools = sdk.wrapRegisteredTools(runner.getAllRegisteredTools(), runner);

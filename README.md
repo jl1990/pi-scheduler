@@ -132,7 +132,9 @@ On restart, overdue one-shot and interval tasks run. Cron catches up the most re
 | `PI_SCHEDULER_CATCHUP_WINDOW_H` | `24` hours |
 | `PI_SCHEDULER_CATCHUP_MAX` | `5` tasks per startup; `0` disables cron catch-up |
 
-Interrupted executions are recorded as failed: one-shot tasks remain failed, while recurring tasks are rescheduled. Shell commands run with your local user permissions.
+Interrupted executions are recorded as failed: one-shot tasks are not retried, while recurring tasks are rescheduled. For an interrupted one-shot shell attempt, `wakeOn: "failure"` or `"always"` queues a follow-up for the persisted Pi session that actually ran it (even for `cwd` and `global` tasks). If another session recovers the task first, the follow-up stays pending until its owner returns. It uses `failurePrompt`, then `followUpPrompt`, then the default instruction. No follow-up is inferred without an identifiable owner or for `wakeOn: "change"`, because no result was observed.
+
+The follow-up reports an unknown command outcome, not a confirmed exit code or termination. Delivery is attempted at most once: if Pi exits during dispatch, history may remain at `wake=dispatching` rather than risking a duplicate wake. Shell commands run with your local user permissions.
 
 ## Development
 
