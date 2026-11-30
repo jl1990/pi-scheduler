@@ -53,6 +53,73 @@ test("Alt+Up restores the pending user message without consuming a scheduled she
 	}
 });
 
+test("installed Pi queues the owner's interrupted shell follow-up on startup", opts, async (t) => {
+	const core = require("../extensions/scheduler/scheduler-core.cjs");
+	const pi = await startLivePi({
+		persistent: true,
+		beforeBind({ session, stateFile, cwd }) {
+			const sessionFile = session.sessionManager.getSessionFile();
+			assert.ok(sessionFile);
+			// Exercise the real Pi queue without contacting a model provider.
+			t.mock.getter(session, "isStreaming", () => true);
+			t.mock.getter(session, "isIdle", () => false);
+			const task = core.createScheduledTask({
+				action: "shell", type: "once", schedule: "1h", scope: "global", cwd,
+				command: "exit 3", wakeOn: "failure", failurePrompt: "Handle the interrupted watch.",
+			});
+			core.markScheduledTaskRunning([task], task.id, new Date(), {
+				runOwner: { pid: 2147483647, sessionFile, attemptId: task.id },
+			});
+			fs.writeFileSync(stateFile, JSON.stringify({ version: 1, tasks: [task] }));
+		},
+	});
+	try {
+		await until(() => pi.session.agent.peekQueuedMessages().length > 0, "interrupted follow-up queued");
+		const queued = pi.session.agent.peekQueuedMessages();
+		assert.equal(queued.length, 1);
+		const content = typeof queued[0].content === "string" ? queued[0].content : queued[0].content[0]?.text;
+		assert.match(content, /interrupted[\s\S]*Handle the interrupted watch\./);
+		const [task] = JSON.parse(fs.readFileSync(pi.stateFile, "utf8")).tasks;
+		assert.equal(task.history[0].wakeDisposition, "delivered");
+		assert.equal(task.runCount, 1);
+	} finally {
+		await pi.close();
+	}
+});
+
+test("installed Pi persists a passive interruption notice in the owner's session file", opts, async () => {
+	const core = require("../extensions/scheduler/scheduler-core.cjs");
+	const pi = await startLivePi({
+		persistent: true,
+		beforeBind({ session, stateFile, cwd }) {
+			const sessionFile = session.sessionManager.getSessionFile();
+			// Pi does not flush a new transcript until it has a conversation.
+			session.sessionManager.appendMessage({ role: "user", content: "Set a reminder", timestamp: Date.now() });
+			const task = core.createScheduledTask({
+				action: "shell", type: "once", schedule: "1h", scope: "global", cwd,
+				command: "exit 3", wakeOn: "never",
+			});
+			core.markScheduledTaskRunning([task], task.id, new Date(), {
+				runOwner: { pid: 2147483647, sessionFile, attemptId: task.id },
+			});
+			fs.writeFileSync(stateFile, JSON.stringify({ version: 1, tasks: [task] }));
+		},
+	});
+	try {
+		const sessionFile = pi.session.sessionManager.getSessionFile();
+		const entries = fs.readFileSync(sessionFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
+		const notices = entries.filter(entry => entry.type === "custom_message" && entry.customType === "scheduled-task");
+		assert.equal(notices.length, 1);
+		assert.equal(notices[0].display, true);
+		assert.match(notices[0].content, /interrupted[\s\S]*not retried/);
+		assert.equal(pi.session.agent.peekQueuedMessages().length, 0);
+		const [task] = JSON.parse(fs.readFileSync(pi.stateFile, "utf8")).tasks;
+		assert.equal(task.history[0].wakeDisposition, "notified");
+	} finally {
+		await pi.close();
+	}
+});
+
 test("installed Pi loads scheduler and validates the combined tool schema", opts, async () => {
 	const pi = await startLivePi();
 	try {
