@@ -333,7 +333,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			},
 			reconcile: () => rescheduleAll(generation),
 		});
-		await deliverInterruptedWakes(ctx, generation);
+		await deliverInterruptedNotices(ctx, generation);
 		// Retry detached work only after a successful refresh, even when the
 		// revision is unchanged. Never spin on a past-due task and a broken store.
 		if (rescheduleAfterRefresh && isSessionActive(ctx, generation)) rescheduleAll(generation);
@@ -405,7 +405,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		}
 	}
 
-	async function deliverInterruptedWakes(ctx: ExtensionContext, generation: number): Promise<void> {
+	async function deliverInterruptedNotices(ctx: ExtensionContext, generation: number): Promise<void> {
 		if (!isSessionActive(ctx, generation)) return;
 		const sessionFile = currentSessionFile(ctx);
 		if (!sessionFile) return;
@@ -418,22 +418,25 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		// Leave snapshot reconciliation to refreshFromStore; these bookkeeping
 		// writes must not hide an unrelated task change from the timer refresh.
 		const { result: claimed } = await store.transact((current: ScheduledTask[]) => {
-			const wakes: { task: ScheduledTask; attemptId: string; instruction: string }[] = [];
-			if (!isSessionActive(ctx, generation)) return wakes;
+			const notices: { task: ScheduledTask; attemptId: string; instruction?: string }[] = [];
+			if (!isSessionActive(ctx, generation)) return notices;
 			for (const task of current) {
 				for (const entry of task.history?.filter(forOwner) ?? []) {
 					const stillRelevant = task.action === "shell" && task.type === "once"
 						&& (task.status === "failed" || task.status === "expired")
 						&& task.result?.interrupted === true && task.result.attemptId === entry.attemptId
-						&& task.result.executionRevision === task.executionRevision
-						&& core.shouldWakeForInterruptedShell(task);
-					const instruction = stillRelevant && core.selectShellFollowUpPrompt(task, { ok: false });
-					entry.wakeDisposition = instruction ? "dispatching" : "suppressed";
+						&& task.result.executionRevision === task.executionRevision;
+					entry.wakeDisposition = stillRelevant ? "dispatching" : "suppressed";
 					if (task.result?.attemptId === entry.attemptId) task.result.wakeDisposition = entry.wakeDisposition;
-					if (instruction) wakes.push({ task, attemptId: entry.attemptId, instruction });
+					if (stillRelevant) {
+						const instruction = core.shouldWakeForInterruptedShell(task)
+							? core.selectShellFollowUpPrompt(task, { ok: false })
+							: undefined;
+						notices.push({ task, attemptId: entry.attemptId, instruction });
+					}
 				}
 			}
-			return wakes;
+			return notices;
 		});
 		if (claimed.length === 0) return;
 
@@ -443,16 +446,15 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				return { id: task.id, attemptId, disposition: "pending" };
 			}
 			try {
-				sendAgentPrompt(ctx, [
+				const message = [
 					`[Scheduled task ${task.id} interrupted]`,
 					`Name: ${taskLabel(task)}`,
 					`Command: ${task.command}`,
 					"The scheduler did not receive a result before the execution was interrupted. The command was not retried and may already have had effects.",
-					"",
-					"Follow-up instruction:",
-					instruction,
-				].join("\n"));
-				return { id: task.id, attemptId, disposition: "delivered" };
+				].join("\n");
+				if (instruction) sendAgentPrompt(ctx, `${message}\n\nFollow-up instruction:\n${instruction}`);
+				else recordMessage(message, undefined, { triggerTurn: false });
+				return { id: task.id, attemptId, disposition: instruction ? "delivered" : "notified" };
 			} catch (error: any) {
 				return { id: task.id, attemptId, disposition: "failed", error: String(error?.message ?? error).slice(0, 1000) };
 			}
@@ -766,7 +768,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		rescheduleAll(generation);
 		startWidgetTick(ctx, generation);
 		startStateRefresh(generation);
-		await runInBackground(() => deliverInterruptedWakes(ctx, generation), ctx, generation, "Failed to deliver interrupted task wake");
+		await runInBackground(() => deliverInterruptedNotices(ctx, generation), ctx, generation, "Failed to deliver interrupted task notice");
 		const catchUpOptions = core.parseCatchUpOptions(process.env);
 		runInBackground(() => catchUpOverdueCronTasks(ctx, generation, catchUpOptions), ctx, generation, "Failed to catch up missed cron tasks");
 	});

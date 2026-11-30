@@ -65,7 +65,35 @@ for (const scope of ["session", "cwd", "global"]) {
 	});
 }
 
-test("periodic recovery wakes the owner; disabled, recurring and nonmatching policies do not wake", async () => {
+test("nonmatching policies leave one message for the owner without waking the agent", async () => {
+	const pending = ["never", "success", "change"].map(wakeOn => running({ scope: "global", sessionFile: undefined, wakeOn }));
+	const h = await runtime(pending);
+	const other = context(h, OTHER);
+	const owner = context(h, OWNER);
+	try {
+		await h.events.session_start({}, other);
+		assert.equal(h.messages.length, 0);
+		assert.ok((await h.tasks()).every(t => t.history[0].wakeDisposition === "pending"));
+		await h.events.session_shutdown({}, other);
+		await h.events.session_start({}, owner);
+		await h.events.session_shutdown({}, owner);
+		await h.events.session_start({}, owner);
+		assert.equal(h.wakes.length, 0);
+		assert.equal(h.messages.length, pending.length);
+		for (const { message, options } of h.messages) {
+			assert.equal(options.triggerTurn, false);
+			assert.match(message.content, /interrupted[\s\S]*not retried/);
+			assert.doesNotMatch(message.content, /Handle the lost CI watch\./);
+		}
+		for (const task of await h.tasks()) {
+			assert.equal(task.history[0].wakeDisposition, "notified");
+			assert.equal(task.result.wakeDisposition, "notified");
+		}
+		assert.equal(h.reruns, 0);
+	} finally { await h.close(); }
+});
+
+test("periodic recovery wakes or notifies the owner but skips ineligible attempts", async () => {
 	let refresh;
 	const disabled = running();
 	disabled.enabled = false;
@@ -78,13 +106,16 @@ test("periodic recovery wakes the owner; disabled, recurring and nonmatching pol
 		await h.events.session_start({}, context(h, OWNER));
 		const task = running({ wakeOn: "always", failurePrompt: undefined });
 		task.expiresAt = new Date(Date.now() - 1000).toISOString();
-		const controls = [disabled, running({ type: "interval" }), ...["never", "success", "change"].map(wakeOn => running({ wakeOn })), running({ scope: "global" }, null), cancelled, superseded, running({}, OWNER, process.pid)];
+		const passive = running({ wakeOn: "never" });
+		const controls = [disabled, running({ type: "interval" }), running({ scope: "global" }, null), cancelled, superseded, running({}, OWNER, process.pid)];
 		const state = JSON.parse(await fs.readFile(h.stateFile, "utf8"));
-		await fs.writeFile(h.stateFile, JSON.stringify({ ...state, revision: state.revision + 1, tasks: [task, ...controls] }));
+		await fs.writeFile(h.stateFile, JSON.stringify({ ...state, revision: state.revision + 1, tasks: [task, passive, ...controls] }));
 		await refresh();
 		await refresh();
-		const [recovered, ...others] = await h.tasks();
+		const [recovered, notified, ...others] = await h.tasks();
 		assert.equal(h.wakes.length, 1);
+		assert.equal(h.messages.filter(({ options }) => !options.triggerTurn).length, 1);
+		assert.equal(notified.history[0].wakeDisposition, "notified");
 		assert.match(h.wakes[0].text, /interrupted[\s\S]*Review this scheduled shell command/);
 		assert.equal(recovered.status, "expired");
 		assert.equal(recovered.history[0].wakeDisposition, "delivered");
