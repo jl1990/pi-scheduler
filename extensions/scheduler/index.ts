@@ -156,8 +156,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		return transaction.result;
 	}
 
-	function runInBackground(run: () => unknown, ctx: ExtensionContext, generation: number, label: string): void {
-		void coordination.runInBackground(run, (error: any) => {
+	function runInBackground(run: () => unknown, ctx: ExtensionContext, generation: number, label: string): Promise<void> {
+		return coordination.runInBackground(run, (error: any) => {
 			rescheduleAfterRefresh = true;
 			const message = `${label}: ${error?.message ?? String(error)}`;
 			if (isSessionActive(ctx, generation) && ctx.hasUI) ctx.ui.notify(message, "error");
@@ -333,11 +333,12 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			},
 			reconcile: () => rescheduleAll(generation),
 		});
+		await deliverInterruptedWakes(ctx, generation);
 		// Retry detached work only after a successful refresh, even when the
 		// revision is unchanged. Never spin on a past-due task and a broken store.
 		if (rescheduleAfterRefresh && isSessionActive(ctx, generation)) rescheduleAll(generation);
 		for (const attemptId of abandonedAttempts) {
-			if (!tasks.some((task) => task.status === "running" && task.runOwner?.attemptId === attemptId)) abandonedAttempts.delete(attemptId);
+			if (!tasks.some((task) => core.hasUnfinishedAttempt(task) && task.runOwner?.attemptId === attemptId)) abandonedAttempts.delete(attemptId);
 		}
 	}
 
@@ -402,6 +403,73 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			// Older Pi clears custom follow-ups on Alt+Up. Keep them recoverable as user text.
 			pi.sendUserMessage(prompt, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
 		}
+	}
+
+	async function deliverInterruptedWakes(ctx: ExtensionContext, generation: number): Promise<void> {
+		if (!isSessionActive(ctx, generation)) return;
+		const sessionFile = currentSessionFile(ctx);
+		if (!sessionFile) return;
+		const forOwner = (entry: any) => entry.outcome?.status === "interrupted"
+			&& entry.ownerSessionFile === sessionFile && entry.wakeDisposition === "pending";
+		if (!tasks.some((task) => task.history?.some(forOwner))) return;
+
+		// Claim under the shared lock before sending. Once dispatch starts, never
+		// replay an ambiguous delivery after a crash (the agent may already be awake).
+		// Leave snapshot reconciliation to refreshFromStore; these bookkeeping
+		// writes must not hide an unrelated task change from the timer refresh.
+		const { result: claimed } = await store.transact((current: ScheduledTask[]) => {
+			const wakes: { task: ScheduledTask; attemptId: string; instruction: string }[] = [];
+			if (!isSessionActive(ctx, generation)) return wakes;
+			for (const task of current) {
+				for (const entry of task.history?.filter(forOwner) ?? []) {
+					const stillRelevant = task.action === "shell" && task.type === "once"
+						&& (task.status === "failed" || task.status === "expired")
+						&& task.result?.interrupted === true && task.result.attemptId === entry.attemptId
+						&& task.result.executionRevision === task.executionRevision
+						&& core.shouldWakeForInterruptedShell(task);
+					const instruction = stillRelevant && core.selectShellFollowUpPrompt(task, { ok: false });
+					entry.wakeDisposition = instruction ? "dispatching" : "suppressed";
+					if (task.result?.attemptId === entry.attemptId) task.result.wakeDisposition = entry.wakeDisposition;
+					if (instruction) wakes.push({ task, attemptId: entry.attemptId, instruction });
+				}
+			}
+			return wakes;
+		});
+		if (claimed.length === 0) return;
+
+		const outcomes = claimed.map(({ task, attemptId, instruction }) => {
+			if (!isSessionActive(ctx, generation) || currentSessionFile(ctx) !== sessionFile) {
+				// Nothing was sent; leave it available when its owner returns.
+				return { id: task.id, attemptId, disposition: "pending" };
+			}
+			try {
+				sendAgentPrompt(ctx, [
+					`[Scheduled task ${task.id} interrupted]`,
+					`Name: ${taskLabel(task)}`,
+					`Command: ${task.command}`,
+					"The scheduler did not receive a result before the execution was interrupted. The command was not retried and may already have had effects.",
+					"",
+					"Follow-up instruction:",
+					instruction,
+				].join("\n"));
+				return { id: task.id, attemptId, disposition: "delivered" };
+			} catch (error: any) {
+				return { id: task.id, attemptId, disposition: "failed", error: String(error?.message ?? error).slice(0, 1000) };
+			}
+		});
+		await store.transact((current: ScheduledTask[]) => {
+			for (const { id, attemptId, disposition, error } of outcomes) {
+				const task = current.find((candidate) => candidate.id === id);
+				const entry = task?.history?.find((run: any) => run.attemptId === attemptId);
+				if (entry?.wakeDisposition !== "dispatching") continue;
+				entry.wakeDisposition = disposition;
+				if (error) entry.wakeError = error;
+				if (task?.result?.attemptId === attemptId) {
+					task.result.wakeDisposition = disposition;
+					if (error) task.result.wakeError = error;
+				}
+			}
+		});
 	}
 
 	async function executeTask(
@@ -698,6 +766,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		rescheduleAll(generation);
 		startWidgetTick(ctx, generation);
 		startStateRefresh(generation);
+		await runInBackground(() => deliverInterruptedWakes(ctx, generation), ctx, generation, "Failed to deliver interrupted task wake");
 		const catchUpOptions = core.parseCatchUpOptions(process.env);
 		runInBackground(() => catchUpOverdueCronTasks(ctx, generation, catchUpOptions), ctx, generation, "Failed to catch up missed cron tasks");
 	});
@@ -915,7 +984,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			const task = await createAndSchedule(params, ctx);
 			return {
 				content: [{ type: "text", text: taskCreatedText(task) }],
-				details: { task, pending: core.pendingTasks(tasks) },
+				details: { task, pending: core.pendingTasks(visibleTasks(ctx)) },
 			};
 		},
 		renderCall(args, theme) {
@@ -967,7 +1036,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			const task = await mutateVisibleTask(ctx, params.id, (visible) => core.cancelScheduledTask(visible, params.id, new Date()));
 			return {
 				content: [{ type: "text", text: `Cancelled scheduled task ${task.id}` }],
-				details: { task, pending: core.pendingTasks(tasks) },
+				details: { task, pending: core.pendingTasks(visibleTasks(ctx)) },
 			};
 		},
 	});
@@ -1035,7 +1104,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			rescheduleAll();
 			return {
 				content: [{ type: "text", text: `${params.action} scheduled task ${task.id}` }],
-				details: { task, pending: core.pendingTasks(tasks) },
+				details: { task, pending: core.pendingTasks(visibleTasks(ctx)) },
 			};
 		},
 	});

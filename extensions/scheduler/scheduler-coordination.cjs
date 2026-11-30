@@ -1,5 +1,7 @@
 "use strict";
 
+const { hasUnfinishedAttempt } = require("./scheduler-core.cjs");
+
 function reconcileSnapshot(snapshot, currentRevision, install, reconcile) {
 	if (snapshot.revision <= currentRevision) return false;
 	install(snapshot.tasks, snapshot.revision);
@@ -8,7 +10,7 @@ function reconcileSnapshot(snapshot, currentRevision, install, reconcile) {
 }
 
 function needsInterruptedRunRecovery(tasks, isOwnerActive) {
-	return tasks.some((task) => task.status === "running" && !isOwnerActive(task.runOwner));
+	return tasks.some((task) => hasUnfinishedAttempt(task) && !isOwnerActive(task.runOwner));
 }
 
 async function refreshSchedulerState(options) {
