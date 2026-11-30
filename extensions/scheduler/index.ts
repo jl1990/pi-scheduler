@@ -107,6 +107,28 @@ function shellResultPrompt(task: ScheduledTask, result: Record<string, any>, ins
 	].join("\n");
 }
 
+function interruptedRunPrompt(task: ScheduledTask, run: Record<string, any>, instruction: string | undefined): string {
+	const lines = [
+		`[Scheduled task ${task.id} interrupted]`,
+		`Name: ${task.name ?? task.title ?? "(unnamed)"}`,
+		`Action: ${task.action}`,
+		`Type: ${task.type}`,
+		`Schedule: ${task.schedule}`,
+		`Started: ${run.startedAt}`,
+		"",
+		"The Pi process running this task exited before the task finished. The task was marked failed and was not re-run.",
+		"",
+	];
+	if (task.action === "shell") lines.push(`Command: ${task.command}`, `CWD: ${task.cwd ?? "(session cwd)"}`, "");
+	else if (task.action === "prompt") lines.push("Prompt:", task.prompt, "");
+	else lines.push(`Message: ${task.message}`, "");
+	lines.push(
+		"Follow-up instruction:",
+		instruction ?? "Decide whether this task still matters: re-enable or reschedule it, act now on what it was waiting for, or let it go.",
+	);
+	return lines.join("\n");
+}
+
 function taskLabel(task: ScheduledTask): string {
 	return task.name || task.title || task.id;
 }
@@ -338,6 +360,44 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		if (rescheduleAfterRefresh && isSessionActive(ctx, generation)) rescheduleAll(generation);
 		for (const attemptId of abandonedAttempts) {
 			if (!tasks.some((task) => task.status === "running" && task.runOwner?.attemptId === attemptId)) abandonedAttempts.delete(attemptId);
+		}
+		// A run is recovered only once its process has exited, which can be after a
+		// restarted session has already started.
+		await reportInterruptedRuns(ctx, generation);
+	}
+
+	// Tell this session about its runs that a dead Pi process interrupted. Each
+	// notice is claimed under the state lock, so it is delivered at most once.
+	async function reportInterruptedRuns(ctx: ExtensionContext, generation: number): Promise<void> {
+		const sessionFile = currentSessionFile(ctx);
+		if (!sessionFile || !tasks.some((task) => core.pendingInterruptedRun(task, sessionFile))) return;
+		const notices = await transactTasks((current) => {
+			if (!isSessionActive(ctx, generation)) return [];
+			return current.flatMap((task) => {
+				const run = core.pendingInterruptedRun(task, sessionFile);
+				if (!run) return [];
+				const notice = core.interruptedRunNotice(task);
+				run.wakeDisposition = notice.wake ? "delivered" : "suppressed";
+				return [{ task: { ...task }, run: { ...run }, ...notice }];
+			});
+		});
+		for (const { task, run, wake, instruction } of notices) {
+			// A session switched away since the claim: leave the notice for its next start.
+			let outcome: Record<string, string> = { wakeDisposition: "pending" };
+			if (isSessionActive(ctx, generation)) {
+				const prompt = interruptedRunPrompt(task, run, instruction);
+				try {
+					if (wake) sendAgentPrompt(ctx, prompt);
+					else recordMessage(`⚠️ ${prompt}`, { task, run });
+					continue;
+				} catch (error: any) {
+					outcome = { wakeDisposition: "failed", wakeError: String(error?.message ?? error).slice(0, 1000) };
+				}
+			}
+			await transactTasks((current) => {
+				const entry = current.find((candidate) => candidate.id === task.id)?.history?.find((item: any) => item.attemptId === run.attemptId);
+				if (entry) Object.assign(entry, outcome);
+			});
 		}
 	}
 
@@ -700,6 +760,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		startStateRefresh(generation);
 		const catchUpOptions = core.parseCatchUpOptions(process.env);
 		runInBackground(() => catchUpOverdueCronTasks(ctx, generation, catchUpOptions), ctx, generation, "Failed to catch up missed cron tasks");
+		runInBackground(() => reportInterruptedRuns(ctx, generation), ctx, generation, "Failed to report interrupted tasks");
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {

@@ -134,6 +134,8 @@ On restart, overdue one-shot and interval tasks run. Cron catches up the most re
 
 Interrupted executions are recorded as failed: one-shot tasks remain failed, while recurring tasks are rescheduled. Shell commands run with your local user permissions.
 
+An interrupted command is never re-run. When an interrupted run leaves its task with no next run, the session that started the run is told once, the next time it is active. If the task could have woken the agent (a prompt, a turn-triggering message, or a shell task whose `wakeOn` is not `never`), the notice is a wake that carries `failurePrompt` or `followUpPrompt`; otherwise it is recorded without a turn. Until then the run's history shows `pending`.
+
 ## Development
 
 ```bash

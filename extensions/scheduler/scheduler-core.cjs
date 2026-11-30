@@ -50,6 +50,7 @@ function normalizeRunHistory(value) {
 		if (typeof entry.wakeReason === "string") clean.wakeReason = entry.wakeReason.slice(0, 120);
 		if (["delivered", "pending", "suppressed", "failed", "no-followup", "session-suppressed", "not-requested"].includes(entry.wakeDisposition)) clean.wakeDisposition = entry.wakeDisposition;
 		if (typeof entry.wakeError === "string") clean.wakeError = entry.wakeError.slice(0, 1000);
+		if (typeof entry.sessionFile === "string" && entry.sessionFile && entry.sessionFile.length <= 4096) clean.sessionFile = entry.sessionFile;
 		valid.set(clean.attemptId, clean);
 	}
 	return [...valid.values()].slice(-DEFAULT_HISTORY_LIMIT);
@@ -65,6 +66,7 @@ function appendRunHistory(task, now, result = {}, status) {
 		durationMs: Math.max(0, now.getTime() - Date.parse(task.startedAt)),
 		outcome: { status, exitCode: result?.code, killed: result?.killed, error: result?.error },
 		wakeReason: result?.wakeReason, wakeDisposition: result?.wakeDisposition, wakeError: result?.wakeError,
+		sessionFile: result?.sessionFile,
 	};
 	task.history = normalizeRunHistory([...history, entry]);
 }
@@ -970,7 +972,7 @@ function markScheduledTaskFailed(tasks, idOrPrefix, nowValue = new Date(), error
 		return task;
 	}
 	task.lastError = error instanceof Error ? error.message : String(error);
-	return finishTaskAfterRun(task, asDate(nowValue), false, { error: task.lastError, superseded: options.superseded === true, interrupted: task.interruptedRun, wakeReason: task.interruptedRun ? "interrupted" : "execution-error", wakeDisposition: "not-requested" });
+	return finishTaskAfterRun(task, asDate(nowValue), false, { error: task.lastError, superseded: options.superseded === true, interrupted: task.interruptedRun, wakeReason: task.interruptedRun ? "interrupted" : "execution-error", wakeDisposition: "not-requested", sessionFile: task.interruptedRun ? task.runOwner?.sessionFile : undefined });
 }
 
 function recoverInterruptedTasks(tasks, nowValue = new Date(), options = {}) {
@@ -986,16 +988,42 @@ function recoverInterruptedTasks(tasks, nowValue = new Date(), options = {}) {
 			task.lastStatus = "error";
 			task.lastError = error.message;
 			task.nextRun = undefined;
-			appendRunHistory(task, now, {error: error.message, wakeReason: "interrupted", wakeDisposition: "not-requested"}, "interrupted");
+			appendRunHistory(task, now, {error: error.message, wakeReason: "interrupted", wakeDisposition: "not-requested", sessionFile: task.runOwner?.sessionFile}, "interrupted");
 			delete task.runOwner;
 			delete task.startedAt;
 			delete task.runAttemptId;
 			continue;
 		}
+		const attemptId = task.runAttemptId ?? task.runOwner?.attemptId;
 		task.interruptedRun = true;
 		markScheduledTaskFailed(tasks, task.id, now, error);
+		// Nothing will run this task again, so its owning session must hear about
+		// the lost run. That session delivers the notice when it is active.
+		const entry = task.history?.at(-1);
+		if (isTerminal(task) && entry?.sessionFile && entry.attemptId === attemptId) entry.wakeDisposition = "pending";
 	}
 	return interrupted;
+}
+
+// The history entry for this session's interrupted run, if the session has not
+// been told about it yet. Only the latest run of a still-finished task counts:
+// a task re-enabled since then has moved on.
+function pendingInterruptedRun(task, sessionFile) {
+	const entry = task.history?.at(-1);
+	if (!sessionFile || !isTerminal(task) || entry?.outcome?.status !== "interrupted") return undefined;
+	return entry.wakeDisposition === "pending" && entry.sessionFile === sessionFile ? entry : undefined;
+}
+
+// An interrupted run wakes the agent when the task could have woken it;
+// otherwise the notice is only recorded. Never re-runs the task.
+function interruptedRunNotice(task) {
+	if (task.action === "shell") {
+		const wakeOn = normalizeWakeOn(task.wakeOn, hasShellFollowUpPrompt(task));
+		return { wake: wakeOn !== "never", instruction: task.failurePrompt || task.followUpPrompt || undefined };
+	}
+	if (task.action === "prompt") return { wake: true };
+	if (task.action === "message") return { wake: task.triggerTurn !== false };
+	return { wake: false };
 }
 
 function shellResultOk(result) {
@@ -1153,6 +1181,8 @@ module.exports = {
 	parseCatchUpOptions,
 	selectCatchUpCronTasks,
 	recoverInterruptedTasks,
+	pendingInterruptedRun,
+	interruptedRunNotice,
 	shellResultFingerprint,
 	cancelScheduledTask,
 	disableScheduledTask,
