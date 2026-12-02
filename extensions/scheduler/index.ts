@@ -111,6 +111,11 @@ function taskLabel(task: ScheduledTask): string {
 	return task.name || task.title || task.id;
 }
 
+function cancellationMessage(task: ScheduledTask): string {
+	const stopping = task.runOwner?.stopRequested === true ? " (stop requested for the running shell command)" : "";
+	return `Cancelled scheduled task ${task.id}${stopping}`;
+}
+
 export default function schedulerExtension(pi: ExtensionAPI) {
 	let tasks: ScheduledTask[] = [];
 	let handles = new Map<string, TimerHandle>();
@@ -123,6 +128,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	let widgetTick: ReturnType<typeof setInterval> | undefined;
 	let rescheduleAfterRefresh = false;
 	const firing = new Set<string>();
+	const runningShells = new Map<string, { taskId: string; controller: AbortController }>();
 	const abandonedAttempts = new Set<string>();
 	const store = createTaskStore({ stateFile: STATE_FILE, sanitize: core.sanitizeTasks });
 
@@ -134,25 +140,32 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		return lifecycle.isSessionContextActive(activeCtx, ctx, sessionGeneration, generation);
 	}
 
+	function shellAttemptStopped(task: ScheduledTask | undefined, attemptId: string): boolean {
+		return task?.runOwner?.attemptId !== attemptId || task.runOwner.stopRequested === true
+			|| task.enabled === false || task.status === "cancelled";
+	}
+
+	function installSnapshot(nextTasks: ScheduledTask[], revision: number): void {
+		tasks = nextTasks;
+		stateRevision = revision;
+		for (const [attemptId, { taskId, controller }] of runningShells) {
+			if (shellAttemptStopped(tasks.find((task) => task.id === taskId), attemptId)) controller.abort();
+		}
+	}
+
 	async function loadTasks(): Promise<boolean> {
 		const snapshot = await store.read();
 		return coordination.reconcileSnapshot(
 			snapshot,
 			stateRevision,
-			(nextTasks: ScheduledTask[], revision: number) => {
-				tasks = nextTasks;
-				stateRevision = revision;
-			},
+			installSnapshot,
 			() => rescheduleAll(),
 		);
 	}
 
 	async function transactTasks<T>(mutator: (current: ScheduledTask[]) => T | Promise<T>): Promise<T> {
 		const transaction = await store.transact(mutator);
-		if (transaction.revision >= stateRevision) {
-			tasks = transaction.tasks;
-			stateRevision = transaction.revision;
-		}
+		if (transaction.revision >= stateRevision) installSnapshot(transaction.tasks, transaction.revision);
 		return transaction.result;
 	}
 
@@ -262,7 +275,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 
 	function scheduleTaskHandle(task: ScheduledTask, ctx: ExtensionContext, generation = sessionGeneration): void {
 		if (!isSessionActive(ctx, generation)) return;
-		if (task.enabled === false || task.status !== "pending") return;
+		if (task.enabled === false || task.status !== "pending" || task.runOwner?.stopRequested === true) return;
 		if (!taskBelongsToSession(task, ctx)) return;
 		clearHandle(task.id);
 
@@ -327,10 +340,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				return core.recoverInterruptedTasks(current, now, options);
 			},
 			now: () => new Date(),
-			install: (nextTasks: ScheduledTask[], revision: number) => {
-				tasks = nextTasks;
-				stateRevision = revision;
-			},
+			install: installSnapshot,
 			reconcile: () => rescheduleAll(generation),
 		});
 		await deliverInterruptedNotices(ctx, generation);
@@ -477,7 +487,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	async function executeTask(
 		task: ScheduledTask,
 		ctx: ExtensionContext,
-		isActive: () => boolean,
+		signal?: AbortSignal,
 	): Promise<Record<string, any>> {
 		if (task.action === "notify") {
 			const message = task.message ?? "Scheduled reminder";
@@ -503,7 +513,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			const timeout = task.timeoutMs ?? DEFAULT_SHELL_TIMEOUT_MS;
 			if (ctx.hasUI) ctx.ui.notify(`Running scheduled command: ${task.command}`, "info");
 
-			const result = await pi.exec("bash", ["-lc", task.command], { cwd, timeout });
+			if (signal?.aborted) return { ok: false };
+			const result = await pi.exec("bash", ["-lc", task.command], { cwd, timeout, signal });
 			const wakeOnChangeFingerprint = core.shellResultFingerprint({
 				stdout: result.stdout ?? "",
 				stderr: result.stderr ?? "",
@@ -520,17 +531,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				wakeOnChangeFingerprint,
 				stdout: truncateMiddle(result.stdout ?? "", MAX_STORED_OUTPUT_CHARS),
 				stderr: truncateMiddle(result.stderr ?? "", MAX_STORED_OUTPUT_CHARS),
+				wakeReason: task.wakeOn ?? "never",
+				wakeDisposition: "suppressed",
 			};
-
-			if (!isActive()) return { ...shellResult, outputSuppressed: true, wakeReason: task.wakeOn ?? "never", wakeDisposition: "session-suppressed" };
-
-			recordMessage(
-				`🖥️ Scheduled command ${task.id} finished with exit code ${result.code}: ${task.command}`,
-				{ task, result: shellResult },
-			);
-
-			shellResult.wakeReason = task.wakeOn ?? "never";
-			shellResult.wakeDisposition = "suppressed";
 
 			return shellResult;
 		}
@@ -558,7 +561,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			// same cwd/global task, but only one can transition it to running.
 			task = await transactTasks((current) => {
 				const candidate = current.find((item) => item.id === taskId);
-				if (!candidate || candidate.enabled === false || candidate.status !== "pending") return undefined;
+				if (!candidate || candidate.enabled === false || candidate.status !== "pending" || candidate.runOwner?.stopRequested === true) return undefined;
 				if (!taskBelongsToSession(candidate, ctx)) return undefined;
 				const persistedNextRun = candidate.nextRun ?? candidate.dueAt;
 				if (claimOptions?.expectedNextRun && persistedNextRun !== claimOptions.expectedNextRun) return undefined;
@@ -584,6 +587,10 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				await transactTasks((current) => {
 					const persisted = current.find((candidate) => candidate.id === taskId);
 					if (persisted?.runOwner?.attemptId !== attemptId) return;
+					if (task?.action === "shell" && shellAttemptStopped(persisted, attemptId)) {
+						core.markScheduledTaskCompleted(current, persisted.id, new Date(), { wakeDisposition: "not-requested" });
+						return;
+					}
 					persisted.status = "pending";
 					persisted.lastStatus = "error";
 					persisted.lastError = "Scheduled task start was cancelled because the Pi session changed";
@@ -593,9 +600,20 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				return;
 			}
 
-			updateStatus(ctx);
-			const result = await executeTask(task, ctx, () => isSessionActive(ctx, generation));
+			const controller = task.action === "shell" ? new AbortController() : undefined;
+			if (controller) {
+				runningShells.set(attemptId, { taskId, controller });
+				if (shellAttemptStopped(tasks.find((candidate) => candidate.id === taskId), attemptId)) controller.abort();
+			}
+			let result: Record<string, any>;
+			try {
+				updateStatus(ctx);
+				result = controller?.signal.aborted ? { ok: false } : await executeTask(task, ctx, controller?.signal);
+			} finally {
+				runningShells.delete(attemptId);
+			}
 			result.attemptId = attemptId;
+			let publishShellResult = false;
 			let wakeRequested = false;
 			let wakeTask: ScheduledTask | undefined;
 			await transactTasks((current) => {
@@ -607,8 +625,11 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 					|| persisted.action !== task?.action || persisted.command !== task?.command
 					|| (persisted.cwd ?? fallbackCwd) !== (task?.cwd ?? fallbackCwd);
 				if (task?.action === "shell" && !result.superseded
-					&& persisted.enabled !== false && persisted.status === "running") {
+					&& !shellAttemptStopped(persisted, attemptId) && persisted.status === "running") {
+					publishShellResult = isSessionActive(ctx, generation);
 					result.wakeReason = persisted.wakeOn ?? "never";
+					result.wakeDisposition = publishShellResult ? "suppressed" : "session-suppressed";
+					if (!publishShellResult) result.outputSuppressed = true;
 					if (persisted.wakeOn !== "change") {
 						wakeRequested = core.shouldWakeForShellResult(persisted, result);
 					} else if (task.wakeOn === "change" && result.wakeOnChangeFingerprint
@@ -617,13 +638,21 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 						persisted.lastResultFingerprint = result.wakeOnChangeFingerprint;
 						persisted.wakeOnChangeKey = `${task.command ?? ""}\0${task.cwd ?? fallbackCwd}`;
 					}
-					if (wakeRequested) {
+					if (wakeRequested && publishShellResult) {
 						result.wakeDisposition = "pending";
 						wakeTask = { ...persisted };
 					}
 				}
 				core.markScheduledTaskCompleted(current, persisted.id, new Date(), result, { ok: result.ok !== false });
 			});
+			// The completion transaction is the ordering point against cancellation.
+			// Never publish results speculatively while the task is still in flight.
+			if (publishShellResult && isSessionActive(ctx, generation)) {
+				void runInBackground(() => recordMessage(
+					`🖥️ Scheduled command ${taskId} finished with exit code ${result.code}: ${task.command}`,
+					{ task, result },
+				), ctx, generation, `Failed to display scheduled command ${taskId} result`);
+			}
 			if (wakeRequested && wakeTask) {
 				result.wakeDisposition = "session-suppressed";
 				if (isSessionActive(ctx, generation)) {
@@ -663,8 +692,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				const superseded = persisted.executionRevision !== task?.executionRevision
 					|| persisted.action !== task?.action || persisted.command !== task?.command
 					|| (persisted.cwd ?? fallbackCwd) !== (task?.cwd ?? fallbackCwd);
+				const publishFailure = !superseded && (task?.action !== "shell" || !shellAttemptStopped(persisted, attemptId));
 				core.markScheduledTaskFailed(current, persisted.id, new Date(), error, { superseded });
-				failedTask = { ...persisted };
+				if (publishFailure) failedTask = { ...persisted };
 			});
 			rescheduleImmediately = true;
 			if (failedTask && isSessionActive(ctx, generation)) {
@@ -846,8 +876,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			}
 			try {
 				const task = await mutateVisibleTask(ctx, id, (visible) => core.cancelScheduledTask(visible, id, new Date()));
-				ctx.ui.notify(`Cancelled scheduled task ${task.id}`, "info");
-				recordMessage(`Cancelled scheduled task ${task.id}`, { task });
+				const message = cancellationMessage(task);
+				ctx.ui.notify(message, "info");
+				recordMessage(message, { task });
 			} catch (error: any) {
 				ctx.ui.notify(error?.message ?? String(error), "error");
 			}
@@ -1029,7 +1060,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "cancel_scheduled_task",
 		label: "Cancel Scheduled Task",
-		description: "Cancel a scheduled task by id or id prefix. Alias for disabling with cancelled status.",
+		description: "Cancel a scheduled task by id or id prefix. Requests a stop if its shell command is running.",
 		promptSnippet: "Cancel a scheduled task by id or prefix",
 		parameters: Type.Object({
 			id: Type.String({ description: "Task id or unique id prefix." }),
@@ -1037,7 +1068,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const task = await mutateVisibleTask(ctx, params.id, (visible) => core.cancelScheduledTask(visible, params.id, new Date()));
 			return {
-				content: [{ type: "text", text: `Cancelled scheduled task ${task.id}` }],
+				content: [{ type: "text", text: cancellationMessage(task) }],
 				details: { task, pending: core.pendingTasks(visibleTasks(ctx)) },
 			};
 		},
