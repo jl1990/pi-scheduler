@@ -85,6 +85,8 @@ for (const scenario of ["timeout", "cron", "invalid-cron", "throwing-reporter", 
 					await new Promise(resolve => setTimeout(resolve, 20));
 					if (scenario === 'completion') {
 						assert.equal((await h.tasks())[0].status, 'running');
+						assert.ok(h.messages.every(({ message }) => !message.content.includes('finished with exit code')),
+							'do not publish a shell result before its completion commits');
 						failWrites = false;
 						await refreshCallback();
 						const [task] = await h.tasks();

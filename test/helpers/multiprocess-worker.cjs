@@ -22,9 +22,13 @@ function execShell(_program, args, options = {}) {
     let stdout = "", stderr = "", timer;
     child.stdout.on("data", (chunk) => { stdout += chunk; });
     child.stderr.on("data", (chunk) => { stderr += chunk; });
-    if (options.timeout) timer = setTimeout(() => child.kill("SIGTERM"), options.timeout);
+    const terminate = () => child.kill("SIGTERM");
+    if (options.signal?.aborted) terminate();
+    else options.signal?.addEventListener("abort", terminate, { once: true });
+    if (options.timeout) timer = setTimeout(terminate, options.timeout);
     child.on("error", reject);
     child.on("close", (code, signal) => {
+      options.signal?.removeEventListener("abort", terminate);
       if (timer) clearTimeout(timer);
       resolve({ code: code ?? 1, signal, killed: signal !== null, stdout, stderr });
     });
@@ -41,7 +45,7 @@ const pi = {
 const sandbox = {
   require: localRequire,
   process: { ...process, env: { ...process.env, PI_SCHEDULER_STATE_FILE: stateFile } },
-  console, setTimeout, clearTimeout, setInterval, clearInterval,
+  console, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
   Cron: localRequire("croner").Cron, randomUUID, homedir: () => path.dirname(stateFile), join: path.join,
   StringEnum: (values) => ({ enum: values }), Text: class {},
   AgentSession: class { dequeueUserMessages() {} },
@@ -55,6 +59,7 @@ process.on("message", async (message) => {
     let result;
     if (message.op === "start") result = await events.session_start({}, context);
     else if (message.op === "schedule") result = await tools.schedule_task.execute("multiprocess", message.args, undefined, undefined, context);
+    else if (message.op === "cancel") result = await tools.cancel_scheduled_task.execute("multiprocess", message.args, undefined, undefined, context);
     else if (message.op === "tasks") result = JSON.parse(await fs.readFile(stateFile, "utf8"));
     else if (message.op === "shutdown") { result = await events.session_shutdown({}, context); }
     else throw new Error(`Unknown worker operation: ${message.op}`);
