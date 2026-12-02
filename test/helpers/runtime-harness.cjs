@@ -65,7 +65,7 @@ async function harness(root, exec, sandboxOverrides = {}) {
   };
   const sandbox = {
     require: localRequire, process: {...process, env: {...process.env, PI_SCHEDULER_STATE_FILE: stateFile}},
-    console, setTimeout, clearTimeout, setInterval, clearInterval,
+    console, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
     Cron: localRequire('croner').Cron, randomUUID, homedir: () => stateDir, join: path.join,
     AgentSession: class { dequeueUserMessages() {} },
     StringEnum: values => ({enum: values}), Text: class {},

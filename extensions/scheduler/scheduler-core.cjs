@@ -701,11 +701,17 @@ function findTask(tasks, idOrPrefix) {
 	return matches[0];
 }
 
+function requestShellStop(task) {
+	// Keep the request on the exact claim, including across disable/enable between refreshes.
+	if (task.action === "shell" && task.runOwner?.attemptId) task.runOwner.stopRequested = true;
+}
+
 function cancelScheduledTask(tasks, idOrPrefix, nowValue = new Date()) {
 	const now = asDate(nowValue);
 	const task = findTask(tasks, idOrPrefix);
 	if (!task) throw new Error(`Scheduled task not found: ${idOrPrefix}`);
 	if (task.status === "cancelled") throw new Error(`Scheduled task ${task.id} is already cancelled`);
+	requestShellStop(task);
 	task.enabled = false;
 	task.status = "cancelled";
 	task.cancelledAt = now.toISOString();
@@ -717,6 +723,7 @@ function disableScheduledTask(tasks, idOrPrefix, nowValue = new Date()) {
 	const now = asDate(nowValue);
 	const task = findTask(tasks, idOrPrefix);
 	if (!task) throw new Error(`Scheduled task not found: ${idOrPrefix}`);
+	requestShellStop(task);
 	task.enabled = false;
 	task.disabledAt = now.toISOString();
 	task.nextRun = undefined;
@@ -776,6 +783,7 @@ function updateScheduledTask(tasks, idOrPrefix, updates = {}, nowValue = new Dat
 	if (updates.action !== undefined) task.action = nextAction;
 	if (updates.type !== undefined) task.type = normalizeType(updates.type);
 	if (updates.scope !== undefined) task.scope = normalizeScope(updates.scope);
+	if (updates.enabled === false) requestShellStop(task);
 	if (updates.enabled !== undefined) task.enabled = Boolean(updates.enabled);
 	if (updates.enabled === true && (task.status === "cancelled" || task.status === "failed" || task.status === "fired")) {
 		task.status = "pending";
@@ -937,10 +945,22 @@ function finishTaskAfterRun(task, now, ok, result) {
 	return task;
 }
 
+function finishStoppedShellAttempt(task, now, result) {
+	appendRunHistory(task, now, { killed: result?.killed, wakeReason: "cancelled", wakeDisposition: "not-requested" }, "cancelled");
+	delete task.runOwner;
+	delete task.startedAt;
+	delete task.runAttemptId;
+	delete task.interruptedRun;
+	if (task.status === "running") task.status = "pending";
+	if (task.lastStatus === "running") delete task.lastStatus;
+	return task;
+}
+
 function markScheduledTaskCompleted(tasks, idOrPrefix, nowValue = new Date(), result, options = {}) {
 	const now = asDate(nowValue);
 	const task = findTask(tasks, idOrPrefix);
 	if (!task) throw new Error(`Scheduled task not found: ${idOrPrefix}`);
+	if (task.runOwner?.stopRequested === true) return finishStoppedShellAttempt(task, now, result);
 	if (task.status === "cancelled") {
 		appendRunHistory(task, now, result, "cancelled");
 		delete task.runOwner;
@@ -964,6 +984,7 @@ function markScheduledTaskFired(tasks, idOrPrefix, nowValue = new Date(), result
 function markScheduledTaskFailed(tasks, idOrPrefix, nowValue = new Date(), error, options = {}) {
 	const task = findTask(tasks, idOrPrefix);
 	if (!task) throw new Error(`Scheduled task not found: ${idOrPrefix}`);
+	if (task.runOwner?.stopRequested === true) return finishStoppedShellAttempt(task, asDate(nowValue));
 	if (task.status === "cancelled") {
 		appendRunHistory(task, asDate(nowValue), {error: error instanceof Error ? error.message : String(error), wakeReason: "execution-error", wakeDisposition: "not-requested"}, "cancelled");
 		delete task.runOwner;
@@ -976,7 +997,7 @@ function markScheduledTaskFailed(tasks, idOrPrefix, nowValue = new Date(), error
 }
 
 function hasUnfinishedAttempt(task) {
-	return task.status === "running" || (task.status === "cancelled" && Boolean(task.runOwner));
+	return task.status === "running" || task.runOwner?.stopRequested === true || (task.status === "cancelled" && Boolean(task.runOwner));
 }
 
 function recoverInterruptedTasks(tasks, nowValue = new Date(), options = {}) {
@@ -985,6 +1006,10 @@ function recoverInterruptedTasks(tasks, nowValue = new Date(), options = {}) {
 		(task) => hasUnfinishedAttempt(task) && !options.isOwnerActive?.(task.runOwner),
 	);
 	for (const task of interrupted) {
+		if (task.runOwner?.stopRequested === true) {
+			finishStoppedShellAttempt(task, now);
+			continue;
+		}
 		const error = new Error("Scheduled task was interrupted before completion");
 		if (task.enabled === false || task.status === "cancelled") {
 			// Preserve an external cancellation or disable while clearing the abandoned run.

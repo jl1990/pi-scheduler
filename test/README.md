@@ -12,7 +12,7 @@ PI_SCHEDULER_LIVE_TESTS=1 pnpm test
 
 Pi is discovered from `pi` on PATH. Set `PI_SCHEDULER_PI_PACKAGE` to its package directory if needed. If Pi's installation cannot resolve its TypeBox peer, set `PI_SCHEDULER_TYPEBOX_PACKAGE` to the absolute path of that installation's `typebox/value` module entry file.
 
-The live tests load the extension through Pi, inspect its registered schemas, and execute scheduled shell commands including a timeout. They use isolated temporary state and do not start model turns or make paid model calls. They are explicitly skipped unless enabled.
+The live tests load the extension through Pi, inspect its registered schemas, and execute scheduled shell commands including a timeout and cancellation of a real process. They use isolated temporary state and do not start model turns or make paid model calls. They are explicitly skipped unless enabled.
 
 The Alt+Up regression also needs a Pi build that preserves custom messages when editing the user queue (`AgentSession.dequeueUserMessages`). To run it with that build:
 

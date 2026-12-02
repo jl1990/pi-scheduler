@@ -148,6 +148,35 @@ test("installed Pi loads scheduler and validates the combined tool schema", opts
 	}
 });
 
+test("installed Pi cancels a real running shell command without publishing its result", opts, async () => {
+	const pi = await startLivePi();
+	let pid;
+	try {
+		const marker = path.join(pi.cwd, "running.pid");
+		const created = await pi.tool("schedule_task").execute("start", {
+			action: "shell", type: "once", scope: "cwd", schedule: "0.03s", timeoutMs: 20000,
+			command: 'printf "%s\\n" "$$" > running.pid; exec sleep 15',
+			wakeOn: "always", failurePrompt: "Must not run on cancellation", cwd: pi.cwd,
+		}, undefined, undefined);
+		const id = created.details.task.id;
+		await until(() => fs.existsSync(marker) && /^\d+$/.test(fs.readFileSync(marker, "utf8").trim()), "real command started");
+		pid = Number(fs.readFileSync(marker, "utf8"));
+		process.kill(pid, 0);
+		await pi.tool("cancel_scheduled_task").execute("cancel", { id }, undefined, undefined);
+		await until(() => JSON.parse(fs.readFileSync(pi.stateFile, "utf8")).tasks[0]?.history?.length, "cancelled shell settled");
+		assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+		const [task] = JSON.parse(fs.readFileSync(pi.stateFile, "utf8")).tasks;
+		assert.equal(task.status, "cancelled");
+		assert.equal(task.history[0].outcome.status, "cancelled");
+		assert.equal(task.history[0].outcome.killed, true);
+		assert.equal(pi.session.agent.peekQueuedMessages().length, 0);
+		assert.ok(pi.session.sessionManager.getEntries().every(entry => !/finished with exit code/.test(String(entry.content ?? ""))));
+	} finally {
+		if (pid) try { process.kill(pid, "SIGTERM"); } catch (error) { if (error.code !== "ESRCH") throw error; }
+		await pi.close();
+	}
+});
+
 test("installed Pi executes scheduled shell stdout/stderr and reports timeout", opts, async () => {
 	const pi = await startLivePi();
 	try {
