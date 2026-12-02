@@ -97,6 +97,10 @@ On Pi builds that preserve extension messages when editing the user queue, Alt+U
 
 Ask Pi to list, update, disable, or remove tasks. Its tools are `schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`, and `manage_scheduled_task`.
 
+Cancelling, disabling, or removing a running shell task requests a stop through Pi's executor. For a shared task running in another Pi process, the owner sees the request on its next state refresh. If the stop is recorded before completion, no command result or follow-up is sent. When retained, the stopped attempt appears as `cancelled` in history and does not consume `maxRuns`. Re-enabling a task lets future attempts run; it does not undo a stop already requested for the old attempt.
+
+Pi's executor signals the direct shell process; commands that launch separate subprocesses can leave those subprocesses running. Stopping cannot undo side effects that have already happened. An expiry deadline still prevents new starts rather than stopping an in-flight command.
+
 Completed runs keep a compact history of the latest 10 attempts (timestamps, duration, outcome, and wake disposition). Use `list_scheduled_tasks` with `includeHistory: true` (and optionally `id`) to inspect it; the default listing remains compact. `delivered` means a wake was submitted to Pi, not that an agent turn finished; `pending` means delivery was not yet recorded.
 
 ```text

@@ -36,6 +36,38 @@ test("two OS processes atomically claim one due occurrence and retain stop-on-su
 	} finally { await h.close(); }
 });
 
+test("a peer cancels the real shell process owned by another Pi instance", async () => {
+	const h = await createMultiprocessHarness(ROOT);
+	const owner = h.worker("owner");
+	let pid;
+	try {
+		await owner.call("start");
+		const pidFile = path.join(h.dir, "shell.pid");
+		const created = await owner.call("schedule", {
+			action: "shell", type: "once", schedule: "0.03s", scope: "cwd", timeoutMs: 20000,
+			command: `printf '%s\\n' "$$" > ${shQuote(pidFile)}; exec sleep 15`, wakeOn: "always",
+		});
+		await waitFor(async () => {
+			pid = Number(await fs.readFile(pidFile, "utf8").catch(() => ""));
+			return pid > 0;
+		}, "owned shell process started");
+		process.kill(pid, 0);
+		const peer = h.worker("peer");
+		await peer.call("start");
+		await peer.call("cancel", { id: created.details.task.id });
+		await waitFor(async () => !!(await h.tasks()).tasks[0]?.history?.length, "owner refresh aborted shell");
+		const [task] = (await h.tasks()).tasks;
+		assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+		assert.equal(task.status, "cancelled");
+		assert.equal(task.runOwner, undefined);
+		assert.equal(task.history[0].outcome.status, "cancelled");
+		assert.equal(task.history[0].outcome.killed, true);
+	} finally {
+		h.crash(owner); // Also cleans up any surviving shell in the failure path.
+		await h.close();
+	}
+});
+
 test("backoff interval is persisted and honored after another process reloads the state", async () => {
 	const h = await createMultiprocessHarness(ROOT);
 	try {
