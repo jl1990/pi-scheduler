@@ -41,7 +41,7 @@ async function harness(root, exec, sandboxOverrides = {}) {
   const source = stripTypeScriptTypes(readFileSync(path.join(root, 'extensions/scheduler/index.ts'), 'utf8'))
     .replace(/^import .*;\s*$/gm, '')
     .replace('export default function schedulerExtension', 'function schedulerExtension');
-  const events = {}, tools = {}, commands = {}, wakes = [], messages = [], userMessages = [];
+  const events = {}, tools = {}, commands = {}, messageRenderers = {}, wakes = [], messages = [], userMessages = [];
   const context = {
     cwd: root, hasUI: false, isIdle: () => true,
     sessionManager: {getSessionFile: () => path.join(stateDir, 'session.jsonl')},
@@ -50,7 +50,7 @@ async function harness(root, exec, sandboxOverrides = {}) {
     on: (name, fn) => events[name] = fn,
     registerTool: tool => tools[tool.name] = tool,
     registerCommand: (name, command) => commands[name] = command,
-    registerMessageRenderer: () => {},
+    registerMessageRenderer: (type, renderer) => messageRenderers[type] = renderer,
     sendUserMessage: (text, options) => {
       userMessages.push({text, options});
       wakes.push({text, options});
@@ -68,7 +68,7 @@ async function harness(root, exec, sandboxOverrides = {}) {
     console, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
     Cron: localRequire('croner').Cron, randomUUID, homedir: () => stateDir, join: path.join,
     AgentSession: class { dequeueUserMessages() {} },
-    StringEnum: values => ({enum: values}), Text: class {},
+    StringEnum: values => ({enum: values}), Text: class { constructor(text) { this.text = text; } },
     Type: new Proxy({}, {get: (_, key) => value => key === 'Object' ? {properties: value} : value}),
     ...sandboxOverrides,
     require: trackedRequire,
@@ -78,7 +78,7 @@ async function harness(root, exec, sandboxOverrides = {}) {
   };
   vm.runInNewContext(source + '\nschedulerExtension(pi);', {...sandbox, pi}, {filename: path.join(root, 'extensions/scheduler/index.ts')});
   return {
-    events, tools, commands, wakes, messages, userMessages, stateFile, context,
+    events, tools, commands, messageRenderers, wakes, messages, userMessages, stateFile, context,
     start: () => events.session_start({}, context),
     call: (name, args) => tools[name].execute('test', args, undefined, undefined, context),
     tasks: async () => JSON.parse(await fs.readFile(stateFile, 'utf8')).tasks,
