@@ -21,6 +21,6 @@ PI_SCHEDULER_PI_PACKAGE=/path/to/pi/packages/coding-agent \
 PI_SCHEDULER_LIVE_TESTS=1 PI_SCHEDULER_QUEUE_TEST=1 node --test test/live-pi.test.cjs
 ```
 
-It runs a real scheduled shell command, invokes the Alt+Up action, and verifies that the editor gets only the user draft and the shell result is still queued. No model call is made.
+It runs a real scheduled shell command while busy, invokes the Alt+Up action, and verifies that the editor gets only the user draft while the shell wake stays held until the session settles. No model call is made.
 
 These tests do not prove exactly-once wake delivery across crashes, nor do they exercise a real model's response to a wake.
