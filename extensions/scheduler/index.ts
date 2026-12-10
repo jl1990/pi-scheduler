@@ -1,6 +1,6 @@
 import { StringEnum } from "@earendil-works/pi-ai";
-import { AgentSession, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { Cron } from "croner";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -39,10 +39,11 @@ type HeldWake = {
 	attemptId: string;
 	generation: number;
 	send: (ctx: ExtensionContext) => void;
+	// Called when delivery fails, so the result still reaches the transcript.
+	onUndelivered?: (ctx: ExtensionContext) => void;
 };
 
-function truncateMiddle(text: string | undefined, maxChars: number): string {
-	const value = text ?? "";
+function truncateMiddle(value: string, maxChars: number): string {
 	if (value.length <= maxChars) return value;
 	const head = Math.floor(maxChars * 0.35);
 	const tail = maxChars - head - 80;
@@ -76,6 +77,8 @@ function scheduledPromptHeader(task: ScheduledTask): string {
 		`Action: ${task.action}`,
 		`Type: ${task.type}`,
 		`Schedule: ${task.schedule}`,
+		// Tasks claimed for a run always have nextRun; the fallbacks cover hand-edited state.
+		/* node:coverage ignore next */
 		`Scheduled for: ${task.nextRun ?? task.dueAt ?? "unknown"}`,
 		"",
 	].join("\n");
@@ -87,31 +90,112 @@ function taskCreatedText(task: ScheduledTask): string {
 	return `Scheduled ${task.action}/${task.type} task${label} ${task.id}${next}: ${core.taskSummary(task)}`;
 }
 
-function shellResultPrompt(task: ScheduledTask, result: Record<string, any>, instruction: string): string {
-	const stdout = truncateMiddle(result.stdout ?? "", MAX_PROMPT_OUTPUT_CHARS);
-	const stderr = truncateMiddle(result.stderr ?? "", MAX_PROMPT_OUTPUT_CHARS);
-	return [
-		scheduledPromptHeader(task).trimEnd(),
-		"A scheduled shell command completed.",
-		"",
-		`Command: ${task.command}`,
-		`CWD: ${result.cwd}`,
-		`Exit code: ${result.code}`,
-		`Timed out/killed: ${Boolean(result.killed)}`,
-		"",
-		"STDOUT:",
-		"```",
-		stdout,
-		"```",
-		"",
-		"STDERR:",
-		"```",
-		stderr,
-		"```",
-		"",
-		"Follow-up instruction:",
+function shellResultStatus(result: Record<string, any>): string {
+	if (result.killed) {
+		return result.code !== undefined && result.code !== null && result.code !== 0
+			? `timed out/killed (exit ${result.code})`
+			: "timed out/killed";
+	}
+	return `exit ${result.code ?? "unknown"}`;
+}
+
+function compactStderrPreview(stderr: string): string | undefined {
+	const trimmed = stderr.trim();
+	if (!trimmed) return undefined;
+	const lines = trimmed.split(/\r?\n/);
+	const previewLines = lines.slice(0, 3).map((line) => (line.length > 200 ? `${line.slice(0, 197)}...` : line));
+	if (lines.length > 3) previewLines.push(`... (${lines.length - 3} more line${lines.length - 3 === 1 ? "" : "s"})`);
+	return previewLines.join("\n");
+}
+
+function shellResultPrompt(
+	task: ScheduledTask,
+	result: Record<string, any>,
+	instruction: string,
+	sessionCwd?: string,
+): string {
+	const name = task.name || task.title;
+	// The stored shell result always holds string output.
+	const stdout = truncateMiddle(result.stdout, MAX_PROMPT_OUTPUT_CHARS);
+	const stderr = truncateMiddle(result.stderr, MAX_PROMPT_OUTPUT_CHARS);
+	const header = name ? `[Scheduled task ${task.id}] ${name}` : `[Scheduled task ${task.id}]`;
+	const lines = [header, `Command: ${task.command}`];
+
+	if (result.cwd && sessionCwd && result.cwd !== sessionCwd) {
+		lines.push(`CWD: ${result.cwd}`);
+	}
+	if (result.code !== 0 && result.code !== undefined && result.code !== null) {
+		lines.push(`Exit code: ${result.code}`);
+	} else if (result.code !== 0 && !result.killed) {
+		lines.push("Exit code: unknown");
+	}
+	if (result.killed) {
+		lines.push("Timed out/killed: true");
+	}
+
+	if (stdout.trim().length > 0) {
+		lines.push("", "STDOUT:", "```", stdout, "```");
+	}
+	if (stderr.trim().length > 0) {
+		lines.push("", "STDERR:", "```", stderr, "```");
+	}
+
+	lines.push("", "Follow-up instruction:", instruction);
+	return lines.join("\n");
+}
+
+function shellWakeDetails(task: ScheduledTask, result: Record<string, any>, instruction: string): Record<string, any> {
+	const details: Record<string, any> = {
+		kind: "shell-wake",
+		taskId: task.id,
+		label: taskLabel(task),
+		code: result.code,
+		killed: Boolean(result.killed),
 		instruction,
-	].join("\n");
+	};
+	const stderrPreview = compactStderrPreview(result.stderr);
+	if (stderrPreview) details.stderrPreview = stderrPreview;
+	return details;
+}
+
+function renderShellWakeMessage(
+	message: { content: unknown; details?: Record<string, any> },
+	options: { expanded?: boolean; keyHint?: (keybinding: any, description: string) => string },
+	theme: any,
+): Text {
+	// Only called for messages whose details mark them as shell wakes.
+	const details = message.details as Record<string, any>;
+	const badge = theme.fg("accent", theme.bold("scheduled"));
+	const content = typeof message.content === "string" ? message.content : String(message.content ?? "");
+
+	if (options?.expanded) {
+		return new Text(`${badge} ${content}`, 0, 0);
+	}
+
+	const label = details.label || details.taskId || "shell";
+	const failed = Boolean(details.killed) || details.code !== 0;
+	const statusText = shellResultStatus(details);
+	const status = failed ? theme.fg("error", statusText) : theme.fg("muted", statusText);
+	const hint = typeof options?.keyHint === "function"
+		? ` ${theme.fg("dim", `(${options.keyHint("app.tools.expand", "to expand")})`)}`
+		: "";
+	const lines = [`${badge} ${label} ${theme.fg("dim", "·")} ${status}${hint}`];
+
+	if (details.stderrPreview) {
+		const stderrLabel = theme.fg(failed ? "error" : "warning", "stderr:");
+		const indented = String(details.stderrPreview).split("\n").map((line) => `  ${line}`).join("\n");
+		lines.push(`${stderrLabel}\n${indented}`);
+	}
+
+	if (details.instruction) {
+		lines.push(String(details.instruction));
+	}
+
+	return new Text(lines.join("\n"), 0, 0);
+}
+
+function shellFinishedText(taskId: string, result: Record<string, any>, task: ScheduledTask): string {
+	return `🖥️ Scheduled command ${taskId} finished with exit code ${result.code}: ${task.command}`;
 }
 
 function taskLabel(task: ScheduledTask): string {
@@ -131,6 +215,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	let sessionGeneration = 0;
 	let stateRevision = -1;
 	let widgetEnabled = true;
+	let widgetCollapsed = false;
 	let renderedWidget: string | undefined;
 	let widgetTick: ReturnType<typeof setInterval> | undefined;
 	let rescheduleAfterRefresh = false;
@@ -214,6 +299,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	function scheduleExpiry(task: ScheduledTask, ctx: ExtensionContext, generation = sessionGeneration): void {
 		if (!task.expiresAt || task.status !== "pending" || !taskBelongsToSession(task, ctx)) return;
 		const deadline = Date.parse(task.expiresAt);
+		// normalizeTask fails tasks whose expiresAt is not a valid date.
+		/* node:coverage ignore next */
 		if (!Number.isFinite(deadline)) return;
 		const timer = setTimeout(() => {
 			runInBackground(async () => {
@@ -229,41 +316,65 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		expiryHandles.set(task.id, timer);
 	}
 
-	function visibleTasks(ctx = activeCtx): ScheduledTask[] {
-		if (!ctx) return tasks;
+	function visibleTasks(ctx: ExtensionContext): ScheduledTask[] {
 		return tasks.filter((task) => taskBelongsToSession(task, ctx));
 	}
 
-	function setWidgetLines(ctx: ExtensionContext, lines: string[] | undefined, onlyIfChanged: boolean): void {
-		const rendered = lines?.join("\n");
+	type WidgetView = { expanded: string[]; collapsed: string };
+
+	function setWidgetView(ctx: ExtensionContext, view: WidgetView | undefined, onlyIfChanged: boolean): void {
+		const rendered = view && JSON.stringify(view);
 		if (onlyIfChanged && rendered === renderedWidget) return;
 		renderedWidget = rendered;
-		if (lines) ctx.ui.setWidget("scheduler", lines, { placement: "belowEditor" });
-		else ctx.ui.setWidget("scheduler", undefined);
+		if (!view) {
+			ctx.ui.setWidget("scheduler", undefined);
+			return;
+		}
+		// RPC and older Pi builds only accept plain lines (RPC drops component factories).
+		if (ctx.mode !== "tui") {
+			ctx.ui.setWidget("scheduler", widgetCollapsed ? [view.collapsed] : view.expanded, { placement: "belowEditor" });
+			return;
+		}
+		// The component reads widgetCollapsed on every render, so a click (Pi's
+		// fullscreen mode routes mouse events to components) toggles it in place.
+		ctx.ui.setWidget("scheduler", () => ({
+			render: (width: number) => (widgetCollapsed ? [view.collapsed] : view.expanded)
+				.map((line) => truncateToWidth(line, width)),
+			invalidate() {},
+			handleMouse(event: { type: string; button: string }) {
+				if (event.type !== "click" || event.button !== "left") return undefined;
+				widgetCollapsed = !widgetCollapsed;
+				return { handled: true };
+			},
+		}), { placement: "belowEditor" });
 	}
 
-	function updateWidget(ctx = activeCtx, onlyIfChanged = false): void {
-		if (!ctx?.hasUI) return;
-		if (!widgetEnabled) {
-			setWidgetLines(ctx, undefined, onlyIfChanged);
+	// Callers check ctx.hasUI first (the widget tick is only started with a UI).
+	function updateWidget(ctx: ExtensionContext, onlyIfChanged = false): void {
+		const pending = widgetEnabled ? core.pendingTasks(visibleTasks(ctx)) : [];
+		if (pending.length === 0) {
+			setWidgetView(ctx, undefined, onlyIfChanged);
 			return;
 		}
 
-		const upcoming = core.pendingTasks(visibleTasks(ctx)).slice(0, 3);
-		if (upcoming.length === 0) {
-			setWidgetLines(ctx, undefined, onlyIfChanged);
-			return;
-		}
-
-		const lines = ["⏰ Scheduled Actions"];
-		for (const task of upcoming) {
+		const count = `⏰ ${pending.length} scheduled`;
+		const expanded = [`${count} ▾`];
+		let collapsed = "";
+		for (const task of pending.slice(0, 3)) {
+			// Enabled pending tasks always have nextRun and runCount; fallbacks cover hand-edited state.
+			/* node:coverage disable */
 			const relative = task.nextRun ? core.formatRelativeTime(task.nextRun) : "no next run";
 			const absolute = task.nextRun ? core.formatAbsoluteTime(task.nextRun) : "";
 			const when = absolute ? `${relative} (${absolute})` : relative;
+			/* node:coverage enable */
 			const last = task.lastStatus ? ` last=${task.lastStatus}` : "";
-			lines.push(`  ✓ ${taskLabel(task)} ${task.action}/${task.type} ${when} runs=${task.runCount ?? 0}${last}`);
+			/* node:coverage disable */
+			expanded.push(`  ✓ ${taskLabel(task)} ${task.action}/${task.type} ${when} runs=${task.runCount ?? 0}${last}`);
+			/* node:coverage enable */
+			collapsed ||= `${count} ▸ next: ${taskLabel(task)} ${relative}`;
 		}
-		setWidgetLines(ctx, lines, onlyIfChanged);
+		if (pending.length > 3) expanded.push(`  … ${pending.length - 3} more (/schedules)`);
+		setWidgetView(ctx, { expanded, collapsed }, onlyIfChanged);
 	}
 
 	function stopWidgetTick(): void {
@@ -287,13 +398,11 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 
 	function updateStatus(ctx = activeCtx): void {
 		if (!ctx?.hasUI) return;
-		const count = core.pendingTasks(visibleTasks(ctx)).length;
-		ctx.ui.setStatus("scheduler", count ? `⏰ ${count} scheduled` : undefined);
 		updateWidget(ctx);
 	}
 
+	// Callers check that the session is still active.
 	function scheduleTaskHandle(task: ScheduledTask, ctx: ExtensionContext, generation = sessionGeneration): void {
-		if (!isSessionActive(ctx, generation)) return;
 		if (task.enabled === false || task.status !== "pending" || task.runOwner?.stopRequested === true) return;
 		if (!taskBelongsToSession(task, ctx)) return;
 		clearHandle(task.id);
@@ -318,6 +427,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			return;
 		}
 
+		// Pending tasks always have nextRun; dueAt covers state from older releases.
+		/* node:coverage ignore next */
 		const dueAt = Date.parse(task.nextRun ?? task.dueAt);
 		if (!Number.isFinite(dueAt)) return;
 		const delay = Math.max(0, dueAt - Date.now());
@@ -372,6 +483,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		// revision is unchanged. Never spin on a past-due task and a broken store.
 		if (rescheduleAfterRefresh && isSessionActive(ctx, generation)) rescheduleAll(generation);
 		for (const attemptId of abandonedAttempts) {
+			// Recovery clears running tasks that lost their owner before this loop runs.
+			/* node:coverage ignore next */
 			if (!tasks.some((task) => core.hasUnfinishedAttempt(task) && task.runOwner?.attemptId === attemptId)) abandonedAttempts.delete(attemptId);
 		}
 	}
@@ -408,6 +521,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		for (const { task, missedAt } of overdue) {
 			if (!isSessionActive(ctx, generation)) return;
 			await fireTask(task.id, ctx, generation, {
+				// Cron tasks always have nextRun; dueAt covers state from older releases.
+				/* node:coverage ignore next */
 				expectedNextRun: task.nextRun ?? task.dueAt,
 				occurrence: missedAt.toISOString(),
 			});
@@ -499,8 +614,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		let delivered = false;
 		try {
 			while (heldWakes.length > 0 && isSessionActive(ctx, generation) && ctx.isIdle()) {
+				// Session changes empty the queue, so every held wake is from this generation.
 				const next = heldWakes.shift()!;
-				if (next.generation !== generation) continue;
 				let disposition = "delivered";
 				let wakeError: string | undefined;
 				try {
@@ -510,6 +625,11 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				} catch (error: any) {
 					disposition = "failed";
 					wakeError = String(error?.message ?? error).slice(0, 1000);
+					try {
+						next.onUndelivered?.(ctx);
+					} catch {
+						// The failure is already recorded in history; keep draining.
+					}
 				}
 				await persistWakeDisposition(next.taskId, next.attemptId, disposition, wakeError);
 				// Deliver at most one wake per idle transition so remaining held wakes
@@ -528,16 +648,16 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		}
 	}
 
-	function sendAgentPrompt(ctx: ExtensionContext, prompt: string): void {
-		if ("dequeueUserMessages" in AgentSession.prototype && typeof AgentSession.prototype.dequeueUserMessages === "function") {
-			recordMessage(prompt, undefined, { triggerTurn: true, deliverAs: "followUp" });
-		} else {
-			// Older Pi clears custom follow-ups on Alt+Up. Keep them recoverable as user text.
-			pi.sendUserMessage(prompt, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
-		}
+	// Wakes are only sent to an idle session (busy-turn wakes are held above), so
+	// this starts a new turn. Never send them as user text: Pi moves queued user
+	// messages into the editor on abort and Alt+Up.
+	function sendAgentPrompt(_ctx: ExtensionContext, prompt: string, details?: Record<string, any>): void {
+		recordMessage(prompt, details, { triggerTurn: true, deliverAs: "followUp" });
 	}
 
 	async function deliverInterruptedNotices(ctx: ExtensionContext, generation: number, duringDrain = false): Promise<void> {
+		// Callers check the session first; the store await is where it can end (covered below).
+		/* node:coverage ignore next */
 		if (!isSessionActive(ctx, generation)) return;
 		const sessionFile = currentSessionFile(ctx);
 		if (!sessionFile) return;
@@ -556,6 +676,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			const notices: { task: ScheduledTask; attemptId: string; instruction?: string }[] = [];
 			let claimedWake = false;
 			let hasDeferredWake = false;
+			// The session can end while this waits for the store lock.
 			if (!isSessionActive(ctx, generation)) return { notices, hasDeferredWake };
 			for (const task of current) {
 				for (const entry of task.history?.filter(forOwner) ?? []) {
@@ -589,8 +710,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		if (claimed.length === 0) return;
 
 		const outcomes = claimed.map(({ task, attemptId, instruction }) => {
+			// Nothing is sent if the session ended or became busy between the claim
+			// and here; leave it available for when its owner is idle.
 			if (!isSessionActive(ctx, generation) || currentSessionFile(ctx) !== sessionFile || (instruction && !ctx.isIdle())) {
-				// Nothing was sent; leave it available when its owner is idle.
 				if (instruction) deferredInterruptedWake = true;
 				return { id: task.id, attemptId, disposition: "pending" };
 			}
@@ -616,6 +738,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			for (const { id, attemptId, disposition, error } of outcomes) {
 				const task = current.find((candidate) => candidate.id === id);
 				const entry = task?.history?.find((run: any) => run.attemptId === attemptId);
+				// Only reachable if another process finished this notice while we were sending.
+				/* node:coverage ignore next */
 				if (entry?.wakeDisposition !== "dispatching") continue;
 				entry.wakeDisposition = disposition;
 				if (error) entry.wakeError = error;
@@ -658,37 +782,38 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			return { ok: true, delivered: "message", triggerTurn, wakeReason: "message", wakeDisposition: triggerTurn ? "delivered" : "not-requested" };
 		}
 
-		if (task.action === "shell") {
-			const cwd = task.cwd || ctx.cwd;
-			const timeout = task.timeoutMs ?? DEFAULT_SHELL_TIMEOUT_MS;
-			if (ctx.hasUI) ctx.ui.notify(`Running scheduled command: ${task.command}`, "info");
+		// Actions are validated on create and load, so only shell is left here.
+		/* node:coverage ignore next */
+		if (task.action !== "shell") throw new Error(`Unsupported scheduled action: ${task.action}`);
+		const cwd = task.cwd || ctx.cwd;
+		const timeout = task.timeoutMs ?? DEFAULT_SHELL_TIMEOUT_MS;
+		if (ctx.hasUI) ctx.ui.notify(`Running scheduled command: ${task.command}`, "info");
 
-			if (signal?.aborted) return { ok: false };
-			const result = await pi.exec("bash", ["-lc", task.command], { cwd, timeout, signal });
-			const wakeOnChangeFingerprint = core.shellResultFingerprint({
-				stdout: result.stdout ?? "",
-				stderr: result.stderr ?? "",
-				code: result.code,
-				killed: result.killed,
-			});
-			const shellResult: Record<string, any> = {
-				ok: result.code === 0 && result.killed !== true,
-				command: task.command,
-				cwd,
-				timeoutMs: timeout,
-				code: result.code,
-				killed: result.killed,
-				wakeOnChangeFingerprint,
-				stdout: truncateMiddle(result.stdout ?? "", MAX_STORED_OUTPUT_CHARS),
-				stderr: truncateMiddle(result.stderr ?? "", MAX_STORED_OUTPUT_CHARS),
-				wakeReason: task.wakeOn ?? "never",
-				wakeDisposition: "suppressed",
-			};
+		// fireTask checks the signal right before calling this, with no await in between.
+		const result = await pi.exec("bash", ["-lc", task.command], { cwd, timeout, signal });
+		const wakeOnChangeFingerprint = core.shellResultFingerprint({
+			stdout: result.stdout ?? "",
+			stderr: result.stderr ?? "",
+			code: result.code,
+			killed: result.killed,
+		});
+		const shellResult: Record<string, any> = {
+			ok: result.code === 0 && result.killed !== true,
+			command: task.command,
+			cwd,
+			timeoutMs: timeout,
+			code: result.code,
+			killed: result.killed,
+			wakeOnChangeFingerprint,
+			stdout: truncateMiddle(result.stdout ?? "", MAX_STORED_OUTPUT_CHARS),
+			stderr: truncateMiddle(result.stderr ?? "", MAX_STORED_OUTPUT_CHARS),
+			// New and normalized shell tasks always have wakeOn; covers hand-edited state.
+			/* node:coverage ignore next */
+			wakeReason: task.wakeOn ?? "never",
+			wakeDisposition: "suppressed",
+		};
 
-			return shellResult;
-		}
-
-		throw new Error(`Unsupported scheduled action: ${task.action}`);
+		return shellResult;
 	}
 
 	async function fireTask(
@@ -713,8 +838,11 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				const candidate = current.find((item) => item.id === taskId);
 				if (!candidate || candidate.enabled === false || candidate.status !== "pending" || candidate.runOwner?.stopRequested === true) return undefined;
 				if (!taskBelongsToSession(candidate, ctx)) return undefined;
+				// Pending tasks always have nextRun; dueAt and the empty string cover older state.
+				/* node:coverage ignore next */
 				const persistedNextRun = candidate.nextRun ?? candidate.dueAt;
 				if (claimOptions?.expectedNextRun && persistedNextRun !== claimOptions.expectedNextRun) return undefined;
+				/* node:coverage ignore next */
 				const dueAt = Date.parse(claimOptions?.occurrence ?? persistedNextRun ?? "");
 				if (!Number.isFinite(dueAt) || dueAt > Date.now()) return undefined;
 				const claimedAt = new Date();
@@ -820,26 +948,29 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			}
 			// The completion transaction is the ordering point against cancellation.
 			// Never publish results speculatively while the task is still in flight.
-			if (publishShellResult && isSessionActive(ctx, generation)) {
-				void runInBackground(() => recordMessage(
-					`🖥️ Scheduled command ${taskId} finished with exit code ${result.code}: ${task.command}`,
-					{ task, result },
-				), ctx, generation, `Failed to display scheduled command ${taskId} result`);
-			}
+			let wakeDelivered = false;
 			if (wakeRequested && wakeTask) {
 				result.wakeDisposition = "session-suppressed";
 				if (isSessionActive(ctx, generation)) {
 					const instruction = core.selectShellFollowUpPrompt(wakeTask, result);
 					result.wakeDisposition = "no-followup";
 					if (instruction) {
-						const prompt = shellResultPrompt(wakeTask, result, instruction);
+						const prompt = shellResultPrompt(wakeTask, result, instruction, fallbackCwd);
+						const details = shellWakeDetails(wakeTask, result, instruction);
 						if (!canDeliverWakeNow(ctx)) {
-							enqueueHeldWake({ taskId, attemptId, generation, send: (active) => sendAgentPrompt(active, prompt) }, ctx);
+							// The held wake shows the result when delivered; if delivery fails,
+							// fall back to the passive completion message.
+							enqueueHeldWake({
+								taskId, attemptId, generation,
+								send: (active) => sendAgentPrompt(active, prompt, details),
+								onUndelivered: publishShellResult ? () => recordMessage(shellFinishedText(taskId, result, task!), { task, result }) : undefined,
+							}, ctx);
 							return;
 						}
 						try {
-							sendAgentPrompt(ctx, prompt);
+							sendAgentPrompt(ctx, prompt, details);
 							result.wakeDisposition = "delivered";
+							wakeDelivered = true;
 						} catch (error: any) {
 							result.wakeDisposition = "failed";
 							result.wakeError = String(error?.message ?? error).slice(0, 1000);
@@ -847,6 +978,10 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 					}
 				}
 				await persistWakeDisposition(taskId, attemptId, result.wakeDisposition, result.wakeError);
+			}
+			if (publishShellResult && !wakeDelivered && isSessionActive(ctx, generation)) {
+				void runInBackground(() => recordMessage(shellFinishedText(taskId, result, task!), { task, result }),
+					ctx, generation, `Failed to display scheduled command ${taskId} result`);
 			}
 		} catch (error: any) {
 			// If even failure persistence fails, the background boundary will
@@ -939,6 +1074,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	}
 
 	pi.registerMessageRenderer("scheduled-task", (message, options, theme) => {
+		if (message.details?.kind === "shell-wake") {
+			return renderShellWakeMessage(message, options, theme);
+		}
 		let text = `${theme.fg("accent", theme.bold("scheduled"))} ${message.content}`;
 		if (options.expanded && message.details) {
 			text += `\n${theme.fg("dim", JSON.stringify(message.details, null, 2))}`;
@@ -998,7 +1136,6 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		stopWidgetTick();
 		refreshLoop.stop();
 		if (ctx.hasUI) {
-			ctx.ui.setStatus("scheduler", undefined);
 			ctx.ui.setWidget("scheduler", undefined);
 		}
 		activeCtx = undefined;
@@ -1136,17 +1273,25 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("schedule-widget", {
-		description: "Turn the compact scheduled-actions widget on or off for this session",
+		description: "Turn the scheduled-actions widget on or off, or collapse/expand it (also by clicking it)",
 		handler: async (args, ctx) => {
 			const value = args.trim().toLowerCase();
+			let message: string;
 			if (value === "off" || value === "false" || value === "0") widgetEnabled = false;
 			else if (value === "on" || value === "true" || value === "1" || value === "") widgetEnabled = true;
-			else {
-				ctx.ui.notify("Usage: /schedule-widget [on|off]", "warning");
+			else if (value === "collapse" || value === "expand" || value === "toggle") {
+				widgetCollapsed = value === "toggle" ? !widgetCollapsed : value === "collapse";
+			} else {
+				ctx.ui.notify("Usage: /schedule-widget [on|off|collapse|expand|toggle]", "warning");
 				return;
 			}
+			if (value === "collapse" || value === "expand" || value === "toggle") {
+				message = `Schedule widget ${widgetCollapsed ? "collapsed" : "expanded"}`;
+			} else {
+				message = `Schedule widget ${widgetEnabled ? "enabled" : "disabled"}`;
+			}
 			updateStatus(ctx);
-			ctx.ui.notify(`Schedule widget ${widgetEnabled ? "enabled" : "disabled"}`, "info");
+			ctx.ui.notify(message, "info");
 		},
 	});
 

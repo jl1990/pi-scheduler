@@ -12,15 +12,18 @@ PI_SCHEDULER_LIVE_TESTS=1 pnpm test
 
 Pi is discovered from `pi` on PATH. Set `PI_SCHEDULER_PI_PACKAGE` to its package directory if needed. If Pi's installation cannot resolve its TypeBox peer, set `PI_SCHEDULER_TYPEBOX_PACKAGE` to the absolute path of that installation's `typebox/value` module entry file.
 
-The live tests load the extension through Pi, inspect its registered schemas, and execute scheduled shell commands including a timeout and cancellation of a real process. They use isolated temporary state and do not start model turns or make paid model calls. They are explicitly skipped unless enabled.
+The live tests load the extension through Pi, inspect its registered schemas, and execute scheduled shell commands including a timeout and cancellation of a real process. They use isolated temporary state and never call a model provider. They are explicitly skipped unless enabled.
 
-The Alt+Up regression also needs a Pi build that preserves custom messages when editing the user queue (`AgentSession.dequeueUserMessages`). To run it with that build:
+`test/live-wake-invariant.test.cjs` drives real Pi turns: a turn is held busy, a scheduled wake fires, the turn is aborted (Pi's Esc handler) or the queue is edited (Alt+Up), and the test checks that scheduler text never enters Pi's queues or the editor and reaches the model exactly once after the session settles. It also loads `test/fixtures/retry-after-settle.ts`, an extension that retries a turn after awaiting in `agent_settled`. Only the model call is replaced (`agent.prompt` records the messages); no provider is contacted, and no patched Pi build is needed.
 
-```sh
-PI_SCHEDULER_PI_PACKAGE=/path/to/pi/packages/coding-agent \
-PI_SCHEDULER_LIVE_TESTS=1 PI_SCHEDULER_QUEUE_TEST=1 node --test test/live-pi.test.cjs
-```
+`test/live-widget-mouse.test.cjs` mounts the scheduled-actions widget in real pi-tui containers, clicks it through them, and checks that its lines fit the terminal width.
 
-It runs a real scheduled shell command while busy, invokes the Alt+Up action, and verifies that the editor gets only the user draft while the shell wake stays held until the session settles. No model call is made.
+The unit harness fails any test in which the scheduler sends a user message: wakes must always be custom `scheduled-task` messages.
+
+## Coverage
+
+`pnpm test:coverage` runs the unit suite (not the live tests, whose Pi-loaded copy of `index.ts` would distort the numbers) and fails below 100% lines, branches and functions. Code that cannot run is removed; what remains uncoverable (hand-edited or legacy state, cross-process races, the croner child-process fallback) carries a `node:coverage` comment with its reason. CI enforces the gate on Node 26, where those comments count for branches and functions; the lcov reporter still lists ignored branches.
+
+Races around shared state are driven deterministically by wrapping the store through the harness's `require` override (see `test/lifecycle-branches.test.cjs` and `test/interrupted-wake-race.test.cjs`).
 
 These tests do not prove exactly-once wake delivery across crashes, nor do they exercise a real model's response to a wake.
