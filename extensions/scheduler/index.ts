@@ -1,5 +1,5 @@
 import { StringEnum } from "@earendil-works/pi-ai";
-import { AgentSession, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Cron } from "croner";
 import { randomUUID } from "node:crypto";
@@ -528,13 +528,11 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		}
 	}
 
-	function sendAgentPrompt(ctx: ExtensionContext, prompt: string): void {
-		if ("dequeueUserMessages" in AgentSession.prototype && typeof AgentSession.prototype.dequeueUserMessages === "function") {
-			recordMessage(prompt, undefined, { triggerTurn: true, deliverAs: "followUp" });
-		} else {
-			// Older Pi clears custom follow-ups on Alt+Up. Keep them recoverable as user text.
-			pi.sendUserMessage(prompt, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
-		}
+	// Wakes are only sent to an idle session (busy-turn wakes are held above), so
+	// this starts a new turn. Never send them as user text: Pi moves queued user
+	// messages into the editor on abort and Alt+Up.
+	function sendAgentPrompt(_ctx: ExtensionContext, prompt: string): void {
+		recordMessage(prompt, undefined, { triggerTurn: true, deliverAs: "followUp" });
 	}
 
 	async function deliverInterruptedNotices(ctx: ExtensionContext, generation: number, duringDrain = false): Promise<void> {

@@ -39,7 +39,8 @@ async function harness(root, exec, sandboxOverrides = {}) {
     return { ...module, runInBackground: (...args) => track(module.runInBackground(...args)) };
   }
   const source = stripTypeScriptTypes(readFileSync(path.join(root, 'extensions/scheduler/index.ts'), 'utf8'))
-    .replace(/^import .*;\s*$/gm, '')
+    // Blank imports instead of deleting them so coverage line numbers match the source.
+    .replace(/^import .*;$/gm, '')
     .replace('export default function schedulerExtension', 'function schedulerExtension');
   const events = {}, tools = {}, commands = {}, wakes = [], messages = [], userMessages = [];
   const context = {
@@ -51,9 +52,12 @@ async function harness(root, exec, sandboxOverrides = {}) {
     registerTool: tool => tools[tool.name] = tool,
     registerCommand: (name, command) => commands[name] = command,
     registerMessageRenderer: () => {},
+    // Released Pi moves queued user messages into the editor on abort and
+    // Alt+Up. Scheduler output must never reach the agent as user input, so
+    // any call fails the delivery (and the test) instead of passing silently.
     sendUserMessage: (text, options) => {
       userMessages.push({text, options});
-      wakes.push({text, options});
+      throw new Error('Scheduler must not send user messages; wakes must be custom messages');
     },
     sendMessage: (message, options) => {
       if (options?.triggerTurn && options?.deliverAs === 'followUp') {
@@ -67,7 +71,6 @@ async function harness(root, exec, sandboxOverrides = {}) {
     require: localRequire, process: {...process, env: {...process.env, PI_SCHEDULER_STATE_FILE: stateFile}},
     console, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
     Cron: localRequire('croner').Cron, randomUUID, homedir: () => stateDir, join: path.join,
-    AgentSession: class { dequeueUserMessages() {} },
     StringEnum: values => ({enum: values}), Text: class {},
     Type: new Proxy({}, {get: (_, key) => value => key === 'Object' ? {properties: value} : value}),
     ...sandboxOverrides,
