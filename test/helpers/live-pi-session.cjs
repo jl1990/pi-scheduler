@@ -22,7 +22,7 @@ function installedPiPackage() {
 	throw new Error(`Could not locate Pi coding-agent package from ${bin}`);
 }
 
-async function startLivePi({ beforeBind, persistent = false } = {}) {
+async function startLivePi({ beforeBind, persistent = false, extraExtensions = [] } = {}) {
 	const codingAgent = process.env.PI_SCHEDULER_PI_PACKAGE || installedPiPackage();
 	const sdk = await import(pathToFileURL(path.join(codingAgent, "dist/index.js")));
 	const requireFromPi = createRequire(path.join(codingAgent, "package.json"));
@@ -54,7 +54,7 @@ async function startLivePi({ beforeBind, persistent = false } = {}) {
 	const loader = new sdk.DefaultResourceLoader({
 		cwd,
 		agentDir,
-		additionalExtensionPaths: [path.resolve(__dirname, "../../extensions/scheduler/index.ts")],
+		additionalExtensionPaths: [path.resolve(__dirname, "../../extensions/scheduler/index.ts"), ...extraExtensions],
 	});
 	await loader.reload();
 	const created = await sdk.createAgentSession({
@@ -97,4 +97,4 @@ function pathToFileURL(file) {
 	return require("node:url").pathToFileURL(file).href;
 }
 
-module.exports = { startLivePi };
+module.exports = { startLivePi, installedPiPackage };

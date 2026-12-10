@@ -39,21 +39,26 @@ async function harness(root, exec, sandboxOverrides = {}) {
     return { ...module, runInBackground: (...args) => track(module.runInBackground(...args)) };
   }
   const source = stripTypeScriptTypes(readFileSync(path.join(root, 'extensions/scheduler/index.ts'), 'utf8'))
-    .replace(/^import .*;\s*$/gm, '')
+    // Blank imports with spaces of the same length: coverage maps byte offsets
+    // back to the original file, so removing characters shifts every line.
+    .replace(/^import .*;$/gm, (line) => ' '.repeat(line.length))
     .replace('export default function schedulerExtension', 'function schedulerExtension');
-  const events = {}, tools = {}, commands = {}, wakes = [], messages = [], userMessages = [];
+  const events = {}, tools = {}, commands = {}, messageRenderers = {}, wakes = [], messages = [], userMessages = [];
   const context = {
-    cwd: root, hasUI: false, isIdle: () => true,
+    cwd: root, mode: "tui", hasUI: false, isIdle: () => true,
     sessionManager: {getSessionFile: () => path.join(stateDir, 'session.jsonl')},
   };
   const pi = {
     on: (name, fn) => events[name] = fn,
     registerTool: tool => tools[tool.name] = tool,
     registerCommand: (name, command) => commands[name] = command,
-    registerMessageRenderer: () => {},
+    registerMessageRenderer: (type, renderer) => messageRenderers[type] = renderer,
+    // Released Pi moves queued user messages into the editor on abort and
+    // Alt+Up. Scheduler output must never reach the agent as user input, so
+    // any call fails the delivery (and the test) instead of passing silently.
     sendUserMessage: (text, options) => {
       userMessages.push({text, options});
-      wakes.push({text, options});
+      throw new Error('Scheduler must not send user messages; wakes must be custom messages');
     },
     sendMessage: (message, options) => {
       if (options?.triggerTurn && options?.deliverAs === 'followUp') {
@@ -67,8 +72,9 @@ async function harness(root, exec, sandboxOverrides = {}) {
     require: localRequire, process: {...process, env: {...process.env, PI_SCHEDULER_STATE_FILE: stateFile}},
     console, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
     Cron: localRequire('croner').Cron, randomUUID, homedir: () => stateDir, join: path.join,
-    AgentSession: class { dequeueUserMessages() {} },
-    StringEnum: values => ({enum: values}), Text: class {},
+    StringEnum: values => ({enum: values}), Text: class { constructor(text) { this.text = text; } },
+    // Character-based stand-in for pi-tui's terminal-width truncation.
+    truncateToWidth: (text, width, ellipsis = '…') => text.length <= width ? text : text.slice(0, Math.max(0, width - ellipsis.length)) + ellipsis,
     Type: new Proxy({}, {get: (_, key) => value => key === 'Object' ? {properties: value} : value}),
     ...sandboxOverrides,
     require: trackedRequire,
@@ -78,7 +84,7 @@ async function harness(root, exec, sandboxOverrides = {}) {
   };
   vm.runInNewContext(source + '\nschedulerExtension(pi);', {...sandbox, pi}, {filename: path.join(root, 'extensions/scheduler/index.ts')});
   return {
-    events, tools, commands, wakes, messages, userMessages, stateFile, context,
+    events, tools, commands, messageRenderers, wakes, messages, userMessages, stateFile, context,
     start: () => events.session_start({}, context),
     call: (name, args) => tools[name].execute('test', args, undefined, undefined, context),
     tasks: async () => JSON.parse(await fs.readFile(stateFile, 'utf8')).tasks,

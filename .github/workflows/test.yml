@@ -11,16 +11,39 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # The 100% coverage gate relies on node:coverage ignore comments counting
+        # for branches and functions, verified on Node 26; Node 24 runs the suite.
+        node: [24, 26]
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6.1.0
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: ${{ matrix.node }}
           cache: pnpm
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Locate the lockfile's Pi for live tests
+        run: |
+          pi_packages=(node_modules/.pnpm/@earendil-works+pi-coding-agent@*/node_modules/@earendil-works/pi-coding-agent)
+          if [ "${#pi_packages[@]}" -ne 1 ] || [ ! -d "${pi_packages[0]}" ]; then
+            echo "Expected exactly one Pi package in node_modules, found: ${pi_packages[*]}" >&2
+            exit 1
+          fi
+          echo "PI_SCHEDULER_PI_PACKAGE=$(realpath "${pi_packages[0]}")" >> "$GITHUB_ENV"
+      - name: Run tests with coverage thresholds
+        if: matrix.node == 26
+        run: pnpm test:coverage
       - name: Run tests
+        if: matrix.node != 26
         run: pnpm test
+      # Separate from coverage: Pi loads index.ts through its own transpiler,
+      # which would be merged into (and distort) the unit-test coverage.
+      - name: Run live Pi tests
+        env:
+          PI_SCHEDULER_LIVE_TESTS: "1"
+        run: node --test test/live-*.test.cjs
       - name: Check npm package contents
         run: pnpm pack --dry-run

@@ -5,6 +5,9 @@ const { createHash, randomUUID } = require("node:crypto");
 function loadCroner() {
 	try {
 		return require("croner");
+	// Exercised by child-process tests in core-branches.test.cjs; the coverage
+	// collector does not see child processes.
+	/* node:coverage disable */
 	} catch (error) {
 		if (error?.code !== "MODULE_NOT_FOUND" || !String(error?.message ?? "").includes("'croner'")) {
 			throw error;
@@ -14,6 +17,7 @@ function loadCroner() {
 		// resolve from this file's real path as a fallback.
 		return createRequire(realpathSync(__filename))("croner");
 	}
+	/* node:coverage enable */
 }
 
 const { Cron } = loadCroner();
@@ -81,14 +85,11 @@ function compactSpaces(text) {
 	return String(text ?? "").trim().replace(/\s+/g, " ");
 }
 
+// The duration pattern only captures units starting with these letters.
+const UNIT_MS = { s: SECOND, m: MINUTE, h: HOUR, d: DAY, w: WEEK };
+
 function unitToMs(unit) {
-	const u = unit.toLowerCase();
-	if (u === "s" || u.startsWith("sec")) return SECOND;
-	if (u === "m" || u.startsWith("min")) return MINUTE;
-	if (u === "h" || u.startsWith("hr") || u.startsWith("hour")) return HOUR;
-	if (u === "d" || u.startsWith("day")) return DAY;
-	if (u === "w" || u.startsWith("week")) return WEEK;
-	return undefined;
+	return UNIT_MS[unit[0].toLowerCase()];
 }
 
 function parseDurationMs(text) {
@@ -115,7 +116,7 @@ function parseDurationMs(text) {
 		if (between.trim() !== "") return null;
 		const value = Number(match[1]);
 		const unitMs = unitToMs(match[2]);
-		if (!Number.isFinite(value) || value <= 0 || !unitMs) return null;
+		if (!Number.isFinite(value) || value <= 0) return null;
 		total += value * unitMs;
 		matched = true;
 		cursor = re.lastIndex;
@@ -151,8 +152,6 @@ function parseTimeToken(text, options = {}) {
 
 function parseClockExpression(text, now) {
 	let input = compactSpaces(text).toLowerCase();
-	if (!input) return null;
-
 	let dayOffset;
 	let hadAt = false;
 
@@ -172,7 +171,7 @@ function parseClockExpression(text, now) {
 		input = input.slice(3).trim();
 	}
 
-	if (!input) return null;
+	// Empty input (from parseWhen's callers or after stripping) parses to null.
 	const parsed = parseTimeToken(input, { allowBareHour: hadAt || dayOffset !== undefined });
 	if (!parsed) return null;
 
@@ -206,9 +205,12 @@ function parseWhen(text, nowValue = new Date()) {
 		return { dueAtMs: clockMs, kind: "clock", normalized: input };
 	}
 
-	const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(input);
-	// Date.parse reads bare ISO dates as UTC midnight; users mean their local midnight.
-	const absoluteMs = dateOnly ? localDateMs(Number(dateOnly[1]), Number(dateOnly[2]), Number(dateOnly[3])) : Date.parse(input);
+	// Date.parse reads bare ISO dates (YYYY, YYYY-MM, YYYY-MM-DD) as UTC
+	// midnight; users mean their local midnight.
+	const dateOnly = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/.exec(input);
+	const absoluteMs = dateOnly
+		? localDateMs(Number(dateOnly[1]), Number(dateOnly[2] ?? 1), Number(dateOnly[3] ?? 1))
+		: Date.parse(input);
 	if (!Number.isNaN(absoluteMs)) {
 		if (absoluteMs <= now.getTime()) throw new Error(`Scheduled time is in the past: ${input}`);
 		return { dueAtMs: absoluteMs, kind: "absolute", normalized: input };
@@ -310,7 +312,7 @@ function validateTaskSchedule(typeValue, scheduleValue, nowValue = new Date()) {
 	}
 
 	try {
-		const cron = new Cron(schedule, { paused: true }, () => {});
+		const cron = new Cron(schedule, { paused: true });
 		const next = cron.nextRun(now);
 		cron.stop();
 		if (!next) throw new Error("No next run could be computed");
@@ -374,7 +376,7 @@ function splitScheduleCommand(args, nowValue = new Date()) {
 	for (let i = 1; i <= maxPrefix; i++) {
 		const schedule = restTokens.slice(0, i).join(" ");
 		const payload = restTokens.slice(i).join(" ").trim();
-		if (!payload) continue;
+		// i stops one token short of the end, so the payload is never empty.
 		try {
 			validateTaskSchedule(type, schedule, nowValue);
 			bestMatch = { action, type, schedule, whenText: schedule, payload };
@@ -583,19 +585,18 @@ function normalizeTask(task, nowValue = new Date()) {
 	return migrated;
 }
 
-function isTaskShape(task) {
-	return normalizeTask(task) !== undefined;
-}
-
 function sanitizeTasks(value, nowValue = new Date()) {
 	if (!Array.isArray(value)) return [];
 	return value.map((task) => normalizeTask(task, nowValue)).filter(Boolean);
 }
 
+function nextRunTime(task) {
+	const time = Date.parse(task.nextRun ?? task.dueAt ?? "");
+	return Number.isFinite(time) ? time : Number.POSITIVE_INFINITY;
+}
+
 function sortByNextRun(a, b) {
-	const aTime = Date.parse(a.nextRun ?? a.dueAt ?? "");
-	const bTime = Date.parse(b.nextRun ?? b.dueAt ?? "");
-	return (Number.isFinite(aTime) ? aTime : Number.POSITIVE_INFINITY) - (Number.isFinite(bTime) ? bTime : Number.POSITIVE_INFINITY);
+	return nextRunTime(a) - nextRunTime(b);
 }
 
 function taskMatchesScope(task, context = {}) {
@@ -662,7 +663,7 @@ function latestMissedCronRun(task, now) {
 
 	let cron;
 	try {
-		cron = new Cron(task.schedule, { paused: true }, () => {});
+		cron = new Cron(task.schedule, { paused: true });
 		const [latest] = cron.previousRuns(1, now);
 		if (latest && latest.getTime() >= persistedNext && latest.getTime() <= now.getTime()) return latest;
 	} catch {
@@ -1072,14 +1073,11 @@ function shouldWakeForShellResult(task, result) {
 	if (wakeOn === "always") return true;
 	if (wakeOn === "success") return ok;
 	if (wakeOn === "failure") return !ok;
-	if (wakeOn === "change") {
-		const fingerprint = shellResultFingerprint(result);
-		const key = `${task.command ?? ""}\0${task.cwd ?? result.cwd ?? ""}`;
-		const changed = task.wakeOnChangeKey === key && task.lastResultFingerprint !== undefined
-			&& task.lastResultFingerprint !== fingerprint;
-		return changed;
-	}
-	return false;
+	// normalizeWakeOn only returns the policies above and "change".
+	const fingerprint = shellResultFingerprint(result);
+	const key = `${task.command ?? ""}\0${task.cwd ?? result.cwd ?? ""}`;
+	return task.wakeOnChangeKey === key && task.lastResultFingerprint !== undefined
+		&& task.lastResultFingerprint !== fingerprint;
 }
 
 function shouldWakeForInterruptedShell(task) {

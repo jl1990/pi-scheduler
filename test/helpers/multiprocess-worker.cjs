@@ -9,7 +9,7 @@ const { randomUUID } = require("node:crypto");
 
 const [root, stateFile, sessionFile] = process.argv.slice(2);
 const source = stripTypeScriptTypes(readFileSync(path.join(root, "extensions/scheduler/index.ts"), "utf8"))
-  .replace(/^import .*;\s*$/gm, "")
+  .replace(/^import .*;$/gm, (line) => ' '.repeat(line.length))
   .replace("export default function schedulerExtension", "function schedulerExtension");
 const localRequire = createRequire(path.join(root, "extensions/scheduler/index.ts"));
 const events = {}, tools = {}, commands = {};
@@ -40,7 +40,7 @@ const pi = {
   registerTool: (tool) => { tools[tool.name] = tool; },
   registerCommand: (name, command) => { commands[name] = command; },
   registerMessageRenderer: () => {},
-  sendUserMessage: () => {}, sendMessage: () => {}, exec: execShell,
+  sendUserMessage: () => { throw new Error("Scheduler must not send user messages"); }, sendMessage: () => {}, exec: execShell,
 };
 const sandbox = {
   require: localRequire,
@@ -48,7 +48,7 @@ const sandbox = {
   console, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
   Cron: localRequire("croner").Cron, randomUUID, homedir: () => path.dirname(stateFile), join: path.join,
   StringEnum: (values) => ({ enum: values }), Text: class {},
-  AgentSession: class { dequeueUserMessages() {} },
+  truncateToWidth: (text) => text,
   Type: new Proxy({}, { get: (_, key) => (value) => key === "Object" ? { properties: value } : value }),
 };
 vm.runInNewContext(source + "\nschedulerExtension(pi);", { ...sandbox, pi }, { filename: path.join(root, "extensions/scheduler/index.ts") });
