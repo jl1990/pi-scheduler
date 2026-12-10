@@ -87,7 +87,7 @@ Cron uses `croner`; six-field expressions with seconds are recommended. Malforme
 
 Use `successPrompt` or `failurePrompt` for outcome-specific instructions, or `followUpPrompt` for either outcome. The wake policy is checked first. Without an explicit policy, supplying a prompt defaults to `always`; otherwise the default is `never`. An explicit matching policy without a custom prompt uses a default review instruction.
 
-On Pi builds that preserve extension messages when editing the user queue, Alt+Up restores only the queued user text. Scheduled prompts and shell wakes stay queued as separate follow-ups. On older Pi versions, the scheduler keeps the original delivery behavior so Alt+Up cannot silently discard a wake.
+When a wake fires while the agent is busy, the scheduler holds it until the turn settles and the session is idle rather than pushing it into Pi's follow-up queue, so aborting a turn (Esc or `ctx.abort()`) or editing queued drafts with Alt+Up cannot move a scheduled wake into the input editor or discard it. Held wakes are kept in memory for the active session, recorded as `pending` until handed to an idle session, and marked `session-suppressed` on clean shutdown or session switch.
 
 `change` stores a SHA-256 fingerprint of the complete (untruncated) shell result in task state. The first run establishes the baseline without waking; repeated identical results stay quiet. Editing the command, working directory, or opting into `change` starts a new baseline. If that first run matches `stopOn`, the task stops silently; use `success` or `failure` when the stopping result must wake the agent.
 
@@ -101,7 +101,7 @@ Cancelling, disabling, or removing a running shell task requests a stop through 
 
 Pi's executor signals the direct shell process; commands that launch separate subprocesses can leave those subprocesses running. Stopping cannot undo side effects that have already happened. An expiry deadline still prevents new starts rather than stopping an in-flight command.
 
-Completed runs keep a compact history of the latest 10 attempts (timestamps, duration, outcome, and wake disposition). Use `list_scheduled_tasks` with `includeHistory: true` (and optionally `id`) to inspect it; the default listing remains compact. `delivered` means a wake was submitted to Pi, not that an agent turn finished; `pending` means delivery was not yet recorded.
+Completed runs keep a compact history of the latest 10 attempts (timestamps, duration, outcome, and wake disposition). Use `list_scheduled_tasks` with `includeHistory: true` (and optionally `id`) to inspect it; the default listing remains compact. `delivered` means a wake was submitted to an idle Pi session, not that an agent turn finished; `pending` means delivery is still waiting (for a busy turn to end or for an interrupted task's owning session to return).
 
 ```text
 /schedules                       # active tasks
