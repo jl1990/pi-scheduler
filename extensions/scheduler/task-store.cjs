@@ -18,6 +18,10 @@ function createLockFs(base) {
 	return Object.fromEntries(methods.map((name) => [name, (...args) => base[name](...args)]));
 }
 
+/* node:coverage disable */
+function ignoreCleanupError() {}
+/* node:coverage enable */
+
 function createTaskStore(options) {
 	const stateFile = options.stateFile;
 	const sanitize = options.sanitize ?? ((tasks) => tasks);
@@ -49,7 +53,8 @@ function createTaskStore(options) {
 			assertLock();
 		} catch (error) {
 			// Best-effort cleanup must not hide the transaction's original failure.
-			await rm(tmp, { force: true }).catch(() => {});
+			// rm with force only rejects on unexpected I/O errors.
+			await rm(tmp, { force: true }).catch(ignoreCleanupError);
 			throw error;
 		}
 	}

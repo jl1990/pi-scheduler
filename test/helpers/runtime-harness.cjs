@@ -39,8 +39,9 @@ async function harness(root, exec, sandboxOverrides = {}) {
     return { ...module, runInBackground: (...args) => track(module.runInBackground(...args)) };
   }
   const source = stripTypeScriptTypes(readFileSync(path.join(root, 'extensions/scheduler/index.ts'), 'utf8'))
-    // Blank imports instead of deleting them so coverage line numbers match the source.
-    .replace(/^import .*;$/gm, '')
+    // Blank imports with spaces of the same length: coverage maps byte offsets
+    // back to the original file, so removing characters shifts every line.
+    .replace(/^import .*;$/gm, (line) => ' '.repeat(line.length))
     .replace('export default function schedulerExtension', 'function schedulerExtension');
   const events = {}, tools = {}, commands = {}, messageRenderers = {}, wakes = [], messages = [], userMessages = [];
   const context = {
