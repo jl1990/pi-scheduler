@@ -135,3 +135,24 @@ test("/schedule-widget collapses, expands and toggles the widget from the keyboa
 		await h.close();
 	}
 });
+
+for (const mode of ["rpc", undefined]) {
+	test(`outside the terminal UI (mode ${mode}) the widget is sent as plain lines, collapsed or expanded`, async () => {
+		const { h, ui } = await widgetRuntime();
+		h.context.mode = mode;
+		try {
+			await schedule(h, "Nightly", "1h");
+			// RPC mode drops component factories, so the widget must stay a string array there.
+			const expanded = ui.current();
+			assert.ok(Array.isArray(expanded), "plain lines");
+			assert.equal(expanded[0], "⏰ 1 scheduled ▾");
+			assert.match(expanded[1], /Nightly/);
+			await h.commands["schedule-widget"].handler("collapse", h.context);
+			const collapsed = ui.current();
+			assert.equal(collapsed.length, 1);
+			assert.match(collapsed[0], /^⏰ 1 scheduled ▸ next: Nightly /);
+		} finally {
+			await h.close();
+		}
+	});
+}

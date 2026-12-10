@@ -330,6 +330,11 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			ctx.ui.setWidget("scheduler", undefined);
 			return;
 		}
+		// RPC and older Pi builds only accept plain lines (RPC drops component factories).
+		if (ctx.mode !== "tui") {
+			ctx.ui.setWidget("scheduler", widgetCollapsed ? [view.collapsed] : view.expanded, { placement: "belowEditor" });
+			return;
+		}
 		// The component reads widgetCollapsed on every render, so a click (Pi's
 		// fullscreen mode routes mouse events to components) toggles it in place.
 		ctx.ui.setWidget("scheduler", () => ({
@@ -671,8 +676,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			const notices: { task: ScheduledTask; attemptId: string; instruction?: string }[] = [];
 			let claimedWake = false;
 			let hasDeferredWake = false;
-			// Only reachable if the session ends while waiting for the store lock.
-			/* node:coverage ignore next */
+			// The session can end while this waits for the store lock.
 			if (!isSessionActive(ctx, generation)) return { notices, hasDeferredWake };
 			for (const task of current) {
 				for (const entry of task.history?.filter(forOwner) ?? []) {
@@ -707,14 +711,11 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 
 		const outcomes = claimed.map(({ task, attemptId, instruction }) => {
 			// Nothing is sent if the session ended or became busy between the claim
-			// and here; leave it available for when its owner is idle. Only
-			// reachable through that race.
-			/* node:coverage disable */
+			// and here; leave it available for when its owner is idle.
 			if (!isSessionActive(ctx, generation) || currentSessionFile(ctx) !== sessionFile || (instruction && !ctx.isIdle())) {
 				if (instruction) deferredInterruptedWake = true;
 				return { id: task.id, attemptId, disposition: "pending" };
 			}
-			/* node:coverage enable */
 			try {
 				const message = [
 					`[Scheduled task ${task.id} interrupted]`,

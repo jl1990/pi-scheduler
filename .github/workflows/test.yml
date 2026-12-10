@@ -11,12 +11,17 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # The 100% coverage gate relies on node:coverage ignore comments counting
+        # for branches and functions, verified on Node 26; Node 24 runs the suite.
+        node: [24, 26]
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6.1.0
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: ${{ matrix.node }}
           cache: pnpm
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
@@ -29,7 +34,11 @@ jobs:
           fi
           echo "PI_SCHEDULER_PI_PACKAGE=$(realpath "${pi_packages[0]}")" >> "$GITHUB_ENV"
       - name: Run tests with coverage thresholds
+        if: matrix.node == 26
         run: pnpm test:coverage
+      - name: Run tests
+        if: matrix.node != 26
+        run: pnpm test
       # Separate from coverage: Pi loads index.ts through its own transpiler,
       # which would be merged into (and distort) the unit-test coverage.
       - name: Run live Pi tests

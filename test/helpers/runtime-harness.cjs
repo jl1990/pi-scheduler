@@ -45,7 +45,7 @@ async function harness(root, exec, sandboxOverrides = {}) {
     .replace('export default function schedulerExtension', 'function schedulerExtension');
   const events = {}, tools = {}, commands = {}, messageRenderers = {}, wakes = [], messages = [], userMessages = [];
   const context = {
-    cwd: root, hasUI: false, isIdle: () => true,
+    cwd: root, mode: "tui", hasUI: false, isIdle: () => true,
     sessionManager: {getSessionFile: () => path.join(stateDir, 'session.jsonl')},
   };
   const pi = {
