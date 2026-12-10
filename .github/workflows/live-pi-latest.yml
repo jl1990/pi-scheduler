@@ -1,0 +1,34 @@
+name: Live Pi (latest)
+
+# Runs the live Pi tests against the newest published Pi so a Pi release that
+# changes queue, abort or settle behavior shows up here. It is scheduled rather
+# than run on pull requests, so a Pi release cannot block unrelated changes.
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6.1.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Install the latest published Pi
+        run: npm install --prefix "$RUNNER_TEMP/pi" --ignore-scripts @earendil-works/pi-coding-agent@latest
+      - name: Run live Pi tests
+        env:
+          PI_SCHEDULER_LIVE_TESTS: "1"
+          PI_SCHEDULER_PI_PACKAGE: ${{ runner.temp }}/pi/node_modules/@earendil-works/pi-coding-agent
+        run: |
+          node -p "'Pi ' + require(process.env.PI_SCHEDULER_PI_PACKAGE + '/package.json').version"
+          node --test test/live-*.test.cjs

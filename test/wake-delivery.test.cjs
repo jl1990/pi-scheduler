@@ -18,7 +18,7 @@ for (const action of ["shell", "prompt"]) {
 			await timers.runNext(runtime);
 			const triggered = runtime.messages.filter(({ options }) => options.triggerTurn);
 			assert.equal(triggered.length, 1);
-			assert.equal(runtime.userMessages.length, 0, "scheduler wakes are not user input on a patched Pi");
+			assert.equal(runtime.userMessages.length, 0, "scheduler wakes are never user input");
 			assert.equal(triggered[0].message.customType, "scheduled-task");
 			assert.equal(triggered[0].message.display, true);
 			assert.equal(triggered[0].options.deliverAs, "followUp");
@@ -52,7 +52,7 @@ for (const action of ["shell", "prompt"]) {
 			await timers.runNext(runtime);
 			const triggered = runtime.messages.filter(({ options }) => options.triggerTurn);
 			assert.equal(triggered.length, 1);
-			assert.equal(runtime.userMessages.length, 0, "scheduler wakes are not user input on a patched Pi");
+			assert.equal(runtime.userMessages.length, 0, "scheduler wakes are never user input");
 			assert.equal(triggered[0].message.customType, "scheduled-task");
 			assert.equal(triggered[0].message.display, true);
 			assert.equal(triggered[0].options.deliverAs, "followUp");
@@ -65,29 +65,28 @@ for (const action of ["shell", "prompt"]) {
 	});
 }
 
-test("an older Pi holds busy wakes out of the queue and delivers directly when idle", async () => {
+test("wakes reach the agent as custom messages, never as user input that abort or Alt+Up could move into the editor", async () => {
+	// Released Pi (1.6.1 through 1.9.0) has no AgentSession.dequeueUserMessages.
+	// The scheduler must not depend on it.
 	const timers = controlledTimers();
-	const runtime = await harness(__dirname + "/..", async () => ({ code: 0, stdout: "legacy output", stderr: "" }), {
-		...timers.sandbox,
-		AgentSession: class {},
-	});
+	const runtime = await harness(__dirname + "/..", async () => ({ code: 0, stdout: "stock pi output", stderr: "" }), timers.sandbox);
 	let idle = false;
 	runtime.context.isIdle = () => idle;
 	try {
 		await runtime.start();
 		await runtime.call("schedule_task", { action: "shell", command: "check", schedule: "0.02s", wakeOn: "always" });
 		await timers.runNext(runtime);
-		assert.equal(runtime.userMessages.length, 0, "must not queue into Pi's follow-up queue while busy");
-		assert.equal(runtime.messages.some(({ options }) => options.triggerTurn), false);
+		assert.equal(runtime.messages.some(({ options }) => options.triggerTurn), false, "nothing is sent while busy");
 		assert.equal((await runtime.tasks())[0].history[0].wakeDisposition, "pending");
 
 		await runtime.events.agent_end({}, runtime.context);
 		idle = true;
 		await timers.runNext(runtime);
-		assert.equal(runtime.userMessages.length, 1);
-		assert.equal(runtime.userMessages[0].options, undefined);
-		assert.match(runtime.userMessages[0].text, /legacy output/);
-		assert.equal(runtime.messages.some(({ options }) => options.triggerTurn), false);
+		const triggered = runtime.messages.filter(({ options }) => options.triggerTurn);
+		assert.equal(triggered.length, 1);
+		assert.equal(triggered[0].message.customType, "scheduled-task");
+		assert.match(triggered[0].message.content, /stock pi output/);
+		assert.equal(runtime.userMessages.length, 0);
 		assert.equal((await runtime.tasks())[0].history[0].wakeDisposition, "delivered");
 	} finally {
 		await runtime.close();

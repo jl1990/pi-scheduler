@@ -20,7 +20,21 @@ jobs:
           cache: pnpm
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
-      - name: Run tests
-        run: pnpm test
+      - name: Locate the lockfile's Pi for live tests
+        run: |
+          pi_packages=(node_modules/.pnpm/@earendil-works+pi-coding-agent@*/node_modules/@earendil-works/pi-coding-agent)
+          if [ "${#pi_packages[@]}" -ne 1 ] || [ ! -d "${pi_packages[0]}" ]; then
+            echo "Expected exactly one Pi package in node_modules, found: ${pi_packages[*]}" >&2
+            exit 1
+          fi
+          echo "PI_SCHEDULER_PI_PACKAGE=$(realpath "${pi_packages[0]}")" >> "$GITHUB_ENV"
+      - name: Run tests with coverage thresholds
+        run: pnpm test:coverage
+      # Separate from coverage: Pi loads index.ts through its own transpiler,
+      # which would be merged into (and distort) the unit-test coverage.
+      - name: Run live Pi tests
+        env:
+          PI_SCHEDULER_LIVE_TESTS: "1"
+        run: node --test test/live-*.test.cjs
       - name: Check npm package contents
         run: pnpm pack --dry-run

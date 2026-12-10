@@ -6,6 +6,7 @@ const core = require("../extensions/scheduler/scheduler-core.cjs");
 
 const ROOT = __dirname + "/..";
 const DEAD_PID = 2147483647;
+const triggeredTurns = (runtime) => runtime.messages.filter(({ options }) => options?.triggerTurn);
 
 for (const action of ["shell", "prompt", "message"]) {
 	test(`holds ${action} wake while busy and delivers on agent_settled`, async () => {
@@ -64,9 +65,7 @@ for (const action of ["shell", "prompt", "message"]) {
 }
 
 test("aborted turn that retries immediately keeps the wake held until the retry settles", async () => {
-	const runtime = await harness(ROOT, async () => ({ code: 0, stdout: "ready", stderr: "" }), {
-		AgentSession: class {},
-	});
+	const runtime = await harness(ROOT, async () => ({ code: 0, stdout: "ready", stderr: "" }));
 	let idle = false;
 	runtime.context.isIdle = () => idle;
 	try {
@@ -91,7 +90,7 @@ test("aborted turn that retries immediately keeps the wake held until the retry 
 		await new Promise((resolve) => setTimeout(resolve, 30));
 		await runtime.settle();
 
-		assert.equal(runtime.userMessages.length, 0, "wake must stay held while retry is running");
+		assert.equal(triggeredTurns(runtime).length, 0, "wake must stay held while retry is running");
 		assert.equal((await runtime.tasks())[0].history[0].wakeDisposition, "pending");
 
 		// Now the retry finishes and the session truly becomes idle.
@@ -99,18 +98,15 @@ test("aborted turn that retries immediately keeps the wake held until the retry 
 		await runtime.events.agent_settled({ aborted: false }, runtime.context);
 		await until(async () => (await runtime.tasks())[0].history[0].wakeDisposition === "delivered", "wake delivered after retry");
 
-		assert.equal(runtime.userMessages.length, 1);
-		assert.equal(runtime.userMessages[0].options, undefined, "idle delivery on Pi without dequeueUserMessages passes no deliverAs");
-		assert.match(runtime.userMessages[0].text, /Act on the check/);
+		assert.equal(triggeredTurns(runtime).length, 1);
+		assert.match(triggeredTurns(runtime)[0].message.content, /Act on the check/);
 	} finally {
 		await runtime.close();
 	}
 });
 
 test("older Pi that only emits agent_end still delivers held wakes once idle", async () => {
-	const runtime = await harness(ROOT, async () => ({ code: 0, stdout: "legacy ok", stderr: "" }), {
-		AgentSession: class {},
-	});
+	const runtime = await harness(ROOT, async () => ({ code: 0, stdout: "legacy ok", stderr: "" }));
 	let idle = false;
 	runtime.context.isIdle = () => idle;
 	try {
@@ -125,7 +121,7 @@ test("older Pi that only emits agent_end still delivers held wakes once idle", a
 		await until(async () => (await runtime.tasks())[0]?.history?.length === 1, "attempt recorded");
 		await runtime.settle();
 
-		assert.equal(runtime.userMessages.length, 0);
+		assert.equal(triggeredTurns(runtime).length, 0);
 		assert.equal((await runtime.tasks())[0].history[0].wakeDisposition, "pending");
 
 		// During agent_end Pi is not yet idle; it becomes idle right after agent_end unwinds.
@@ -133,9 +129,8 @@ test("older Pi that only emits agent_end still delivers held wakes once idle", a
 		idle = true;
 		await until(async () => (await runtime.tasks())[0].history[0].wakeDisposition === "delivered", "delivered after agent_end");
 
-		assert.equal(runtime.userMessages.length, 1);
-		assert.equal(runtime.userMessages[0].options, undefined);
-		assert.match(runtime.userMessages[0].text, /legacy ok/);
+		assert.equal(triggeredTurns(runtime).length, 1);
+		assert.match(triggeredTurns(runtime)[0].message.content, /legacy ok/);
 	} finally {
 		await runtime.close();
 	}

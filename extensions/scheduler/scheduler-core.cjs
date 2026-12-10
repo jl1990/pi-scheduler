@@ -206,9 +206,12 @@ function parseWhen(text, nowValue = new Date()) {
 		return { dueAtMs: clockMs, kind: "clock", normalized: input };
 	}
 
-	const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(input);
-	// Date.parse reads bare ISO dates as UTC midnight; users mean their local midnight.
-	const absoluteMs = dateOnly ? localDateMs(Number(dateOnly[1]), Number(dateOnly[2]), Number(dateOnly[3])) : Date.parse(input);
+	// Date.parse reads bare ISO dates (YYYY, YYYY-MM, YYYY-MM-DD) as UTC
+	// midnight; users mean their local midnight.
+	const dateOnly = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/.exec(input);
+	const absoluteMs = dateOnly
+		? localDateMs(Number(dateOnly[1]), Number(dateOnly[2] ?? 1), Number(dateOnly[3] ?? 1))
+		: Date.parse(input);
 	if (!Number.isNaN(absoluteMs)) {
 		if (absoluteMs <= now.getTime()) throw new Error(`Scheduled time is in the past: ${input}`);
 		return { dueAtMs: absoluteMs, kind: "absolute", normalized: input };
@@ -581,10 +584,6 @@ function normalizeTask(task, nowValue = new Date()) {
 	}
 
 	return migrated;
-}
-
-function isTaskShape(task) {
-	return normalizeTask(task) !== undefined;
 }
 
 function sanitizeTasks(value, nowValue = new Date()) {
