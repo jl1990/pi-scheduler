@@ -34,6 +34,13 @@ type TimerHandle =
 	| { kind: "timeout"; handle: NodeJS.Timeout }
 	| { kind: "cron"; handle: Cron };
 
+type HeldWake = {
+	taskId: string;
+	attemptId: string;
+	generation: number;
+	send: (ctx: ExtensionContext) => void;
+};
+
 function truncateMiddle(text: string | undefined, maxChars: number): string {
 	const value = text ?? "";
 	if (value.length <= maxChars) return value;
@@ -130,6 +137,12 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	const firing = new Set<string>();
 	const runningShells = new Map<string, { taskId: string; controller: AbortController }>();
 	const abandonedAttempts = new Set<string>();
+	let heldWakes: HeldWake[] = [];
+	let wakeDrainTimer: ReturnType<typeof setTimeout> | undefined;
+	let drainingHeldWakes = false;
+	let drainRequestedWhileDraining = false;
+	let deferredInterruptedWake = false;
+	let lastHeldWakeDispatchedAt: number | undefined;
 	const store = createTaskStore({ stateFile: STATE_FILE, sanitize: core.sanitizeTasks });
 
 	function isOwnerActive(owner: Record<string, any> | undefined): boolean {
@@ -186,6 +199,12 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		const expiry = expiryHandles.get(id);
 		if (expiry) clearTimeout(expiry);
 		expiryHandles.delete(id);
+	}
+
+	function clearWakeDrainTimer(): void {
+		if (!wakeDrainTimer) return;
+		clearTimeout(wakeDrainTimer);
+		wakeDrainTimer = undefined;
 	}
 
 	function clearTimers(): void {
@@ -344,6 +363,11 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			reconcile: () => rescheduleAll(generation),
 		});
 		await deliverInterruptedNotices(ctx, generation);
+		if ((heldWakes.length > 0 || deferredInterruptedWake) && isSessionActive(ctx, generation) && ctx.isIdle()
+			&& (lastHeldWakeDispatchedAt === undefined || Date.now() - lastHeldWakeDispatchedAt >= STATE_REFRESH_INTERVAL_MS)) {
+			lastHeldWakeDispatchedAt = undefined;
+			scheduleWakeDrain(ctx, generation);
+		}
 		// Retry detached work only after a successful refresh, even when the
 		// revision is unchanged. Never spin on a past-due task and a broken store.
 		if (rescheduleAfterRefresh && isSessionActive(ctx, generation)) rescheduleAll(generation);
@@ -406,6 +430,104 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		);
 	}
 
+	function canDeliverWakeNow(ctx: ExtensionContext, duringDrain = false): boolean {
+		return ctx.isIdle() && heldWakes.length === 0 && (duringDrain || (!drainingHeldWakes && !wakeDrainTimer));
+	}
+
+	async function persistWakeDisposition(
+		taskId: string,
+		attemptId: string,
+		wakeDisposition: string,
+		wakeError?: string,
+	): Promise<void> {
+		await transactTasks((current) => {
+			const persisted = current.find((candidate) => candidate.id === taskId);
+			const historyEntry = persisted?.history?.find((entry: any) => entry.attemptId === attemptId);
+			if (historyEntry) {
+				historyEntry.wakeDisposition = wakeDisposition;
+				if (wakeError) historyEntry.wakeError = wakeError;
+			}
+			if (persisted?.result?.attemptId === attemptId) {
+				persisted.result.wakeDisposition = wakeDisposition;
+				if (wakeError) persisted.result.wakeError = wakeError;
+			}
+		});
+	}
+
+	function markHeldWakesSuppressed(current: ScheduledTask[], dropped: HeldWake[]): void {
+		for (const wake of dropped) {
+			const persisted = current.find((candidate) => candidate.id === wake.taskId);
+			const historyEntry = persisted?.history?.find((entry: any) => entry.attemptId === wake.attemptId);
+			if (historyEntry?.wakeDisposition === "pending") historyEntry.wakeDisposition = "session-suppressed";
+			if (persisted?.result?.attemptId === wake.attemptId && persisted.result.wakeDisposition === "pending") {
+				persisted.result.wakeDisposition = "session-suppressed";
+			}
+		}
+	}
+
+	function enqueueHeldWake(wake: HeldWake, ctx: ExtensionContext): void {
+		heldWakes.push(wake);
+		if (ctx.isIdle() && !drainingHeldWakes) scheduleWakeDrain(ctx, wake.generation);
+	}
+
+	function scheduleWakeDrain(ctx: ExtensionContext, generation = sessionGeneration): void {
+		if (!isSessionActive(ctx, generation)) return;
+		if (heldWakes.length === 0 && !deferredInterruptedWake) return;
+		if (drainingHeldWakes) {
+			drainRequestedWhileDraining = true;
+			return;
+		}
+		if (wakeDrainTimer) return;
+		// Defer one macrotask so Pi finishes unwinding agent_end / agent_settled
+		// (including deferred settled actions and immediate abort retries)
+		// before checking ctx.isIdle().
+		wakeDrainTimer = setTimeout(() => {
+			wakeDrainTimer = undefined;
+			void runInBackground(
+				() => drainHeldWakes(ctx, generation),
+				ctx,
+				generation,
+				"Failed to deliver held scheduled wake",
+			);
+		}, 0);
+	}
+
+	async function drainHeldWakes(ctx: ExtensionContext, generation: number): Promise<void> {
+		if (drainingHeldWakes || !isSessionActive(ctx, generation) || !ctx.isIdle()) return;
+		drainingHeldWakes = true;
+		drainRequestedWhileDraining = false;
+		let delivered = false;
+		try {
+			while (heldWakes.length > 0 && isSessionActive(ctx, generation) && ctx.isIdle()) {
+				const next = heldWakes.shift()!;
+				if (next.generation !== generation) continue;
+				let disposition = "delivered";
+				let wakeError: string | undefined;
+				try {
+					next.send(ctx);
+					delivered = true;
+					lastHeldWakeDispatchedAt = Date.now();
+				} catch (error: any) {
+					disposition = "failed";
+					wakeError = String(error?.message ?? error).slice(0, 1000);
+				}
+				await persistWakeDisposition(next.taskId, next.attemptId, disposition, wakeError);
+				// Deliver at most one wake per idle transition so remaining held wakes
+				// wait for the new turn to settle instead of entering Pi's queue.
+				if (delivered) break;
+			}
+			if (!delivered && deferredInterruptedWake && isSessionActive(ctx, generation) && ctx.isIdle()) {
+				await deliverInterruptedNotices(ctx, generation, true);
+			}
+		} finally {
+			drainingHeldWakes = false;
+			if (drainRequestedWhileDraining) {
+				drainRequestedWhileDraining = false;
+				scheduleWakeDrain(ctx, generation);
+			}
+		}
+	}
+
 	function sendAgentPrompt(ctx: ExtensionContext, prompt: string): void {
 		if ("dequeueUserMessages" in AgentSession.prototype && typeof AgentSession.prototype.dequeueUserMessages === "function") {
 			recordMessage(prompt, undefined, { triggerTurn: true, deliverAs: "followUp" });
@@ -415,44 +537,61 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		}
 	}
 
-	async function deliverInterruptedNotices(ctx: ExtensionContext, generation: number): Promise<void> {
+	async function deliverInterruptedNotices(ctx: ExtensionContext, generation: number, duringDrain = false): Promise<void> {
 		if (!isSessionActive(ctx, generation)) return;
 		const sessionFile = currentSessionFile(ctx);
 		if (!sessionFile) return;
 		const forOwner = (entry: any) => entry.outcome?.status === "interrupted"
 			&& entry.ownerSessionFile === sessionFile && entry.wakeDisposition === "pending";
-		if (!tasks.some((task) => task.history?.some(forOwner))) return;
+		if (!tasks.some((task) => task.history?.some(forOwner))) {
+			deferredInterruptedWake = false;
+			return;
+		}
 
 		// Claim under the shared lock before sending. Once dispatch starts, never
 		// replay an ambiguous delivery after a crash (the agent may already be awake).
 		// Leave snapshot reconciliation to refreshFromStore; these bookkeeping
 		// writes must not hide an unrelated task change from the timer refresh.
-		const { result: claimed } = await store.transact((current: ScheduledTask[]) => {
+		const { result: { notices: claimed, hasDeferredWake } } = await store.transact((current: ScheduledTask[]) => {
 			const notices: { task: ScheduledTask; attemptId: string; instruction?: string }[] = [];
-			if (!isSessionActive(ctx, generation)) return notices;
+			let claimedWake = false;
+			let hasDeferredWake = false;
+			if (!isSessionActive(ctx, generation)) return { notices, hasDeferredWake };
 			for (const task of current) {
 				for (const entry of task.history?.filter(forOwner) ?? []) {
 					const stillRelevant = task.action === "shell" && task.type === "once"
 						&& (task.status === "failed" || task.status === "expired")
 						&& task.result?.interrupted === true && task.result.attemptId === entry.attemptId
 						&& task.result.executionRevision === task.executionRevision;
-					entry.wakeDisposition = stillRelevant ? "dispatching" : "suppressed";
-					if (task.result?.attemptId === entry.attemptId) task.result.wakeDisposition = entry.wakeDisposition;
-					if (stillRelevant) {
-						const instruction = core.shouldWakeForInterruptedShell(task)
-							? core.selectShellFollowUpPrompt(task, { ok: false })
-							: undefined;
-						notices.push({ task, attemptId: entry.attemptId, instruction });
+					if (!stillRelevant) {
+						entry.wakeDisposition = "suppressed";
+						if (task.result?.attemptId === entry.attemptId) task.result.wakeDisposition = entry.wakeDisposition;
+						continue;
 					}
+					const instruction = core.shouldWakeForInterruptedShell(task)
+						? core.selectShellFollowUpPrompt(task, { ok: false })
+						: undefined;
+					if (instruction && (claimedWake || !canDeliverWakeNow(ctx, duringDrain))) {
+						// Leave waking notices pending on disk while busy so abort cannot
+						// drop them into the editor and they still survive a restart.
+						hasDeferredWake = true;
+						continue;
+					}
+					entry.wakeDisposition = "dispatching";
+					if (task.result?.attemptId === entry.attemptId) task.result.wakeDisposition = entry.wakeDisposition;
+					if (instruction) claimedWake = true;
+					notices.push({ task, attemptId: entry.attemptId, instruction });
 				}
 			}
-			return notices;
+			return { notices, hasDeferredWake };
 		});
+		deferredInterruptedWake = hasDeferredWake;
 		if (claimed.length === 0) return;
 
 		const outcomes = claimed.map(({ task, attemptId, instruction }) => {
-			if (!isSessionActive(ctx, generation) || currentSessionFile(ctx) !== sessionFile) {
-				// Nothing was sent; leave it available when its owner returns.
+			if (!isSessionActive(ctx, generation) || currentSessionFile(ctx) !== sessionFile || (instruction && !ctx.isIdle())) {
+				// Nothing was sent; leave it available when its owner is idle.
+				if (instruction) deferredInterruptedWake = true;
 				return { id: task.id, attemptId, disposition: "pending" };
 			}
 			try {
@@ -462,8 +601,12 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 					`Command: ${task.command}`,
 					"The scheduler did not receive a result before the execution was interrupted. The command was not retried and may already have had effects.",
 				].join("\n");
-				if (instruction) sendAgentPrompt(ctx, `${message}\n\nFollow-up instruction:\n${instruction}`);
-				else recordMessage(message, undefined, { triggerTurn: false });
+				if (instruction) {
+					sendAgentPrompt(ctx, `${message}\n\nFollow-up instruction:\n${instruction}`);
+					lastHeldWakeDispatchedAt = Date.now();
+				} else {
+					recordMessage(message, undefined, { triggerTurn: false });
+				}
 				return { id: task.id, attemptId, disposition: instruction ? "delivered" : "notified" };
 			} catch (error: any) {
 				return { id: task.id, attemptId, disposition: "failed", error: String(error?.message ?? error).slice(0, 1000) };
@@ -497,6 +640,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		}
 
 		if (task.action === "prompt") {
+			if (!canDeliverWakeNow(ctx)) {
+				return { ok: true, delivered: "prompt", wakeReason: "prompt", wakeDisposition: "pending" };
+			}
 			const prompt = `${scheduledPromptHeader(task)}${task.prompt}`;
 			sendAgentPrompt(ctx, prompt);
 			return { ok: true, delivered: "prompt", wakeReason: "prompt", wakeDisposition: "delivered" };
@@ -504,8 +650,12 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 
 		if (task.action === "message") {
 			const message = task.message ?? "Scheduled message";
-			recordMessage(`⏰ ${message}`, { task }, { triggerTurn: task.triggerTurn !== false });
-			return { ok: true, delivered: "message", triggerTurn: task.triggerTurn !== false, wakeReason: "message", wakeDisposition: task.triggerTurn !== false ? "delivered" : "not-requested" };
+			const triggerTurn = task.triggerTurn !== false;
+			if (triggerTurn && !canDeliverWakeNow(ctx)) {
+				return { ok: true, delivered: "message", triggerTurn: true, wakeReason: "message", wakeDisposition: "pending" };
+			}
+			recordMessage(`⏰ ${message}`, { task }, { triggerTurn });
+			return { ok: true, delivered: "message", triggerTurn, wakeReason: "message", wakeDisposition: triggerTurn ? "delivered" : "not-requested" };
 		}
 
 		if (task.action === "shell") {
@@ -616,6 +766,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			let publishShellResult = false;
 			let wakeRequested = false;
 			let wakeTask: ScheduledTask | undefined;
+			let heldTaskWake: ((active: ExtensionContext) => void) | undefined;
 			await transactTasks((current) => {
 				const persisted = current.find((candidate) => candidate.id === taskId);
 				if (persisted?.runOwner?.attemptId !== attemptId) return;
@@ -642,9 +793,31 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 						result.wakeDisposition = "pending";
 						wakeTask = { ...persisted };
 					}
+				} else if ((task?.action === "prompt" || task?.action === "message") && result.wakeDisposition === "pending") {
+					if (result.superseded || persisted.status !== "running") {
+						result.wakeDisposition = "suppressed";
+					} else if (!isSessionActive(ctx, generation)) {
+						result.wakeDisposition = "session-suppressed";
+					} else {
+						const snapshot = { ...persisted };
+						if (task.action === "prompt") {
+							const prompt = `${scheduledPromptHeader(snapshot)}${snapshot.prompt}`;
+							heldTaskWake = (active) => sendAgentPrompt(active, prompt);
+						} else {
+							const message = snapshot.message ?? "Scheduled message";
+							heldTaskWake = () => recordMessage(`⏰ ${message}`, { task: snapshot }, { triggerTurn: true });
+						}
+					}
 				}
 				core.markScheduledTaskCompleted(current, persisted.id, new Date(), result, { ok: result.ok !== false });
 			});
+			if (heldTaskWake) {
+				if (!isSessionActive(ctx, generation)) {
+					await persistWakeDisposition(taskId, attemptId, "session-suppressed");
+				} else {
+					enqueueHeldWake({ taskId, attemptId, generation, send: heldTaskWake }, ctx);
+				}
+			}
 			// The completion transaction is the ordering point against cancellation.
 			// Never publish results speculatively while the task is still in flight.
 			if (publishShellResult && isSessionActive(ctx, generation)) {
@@ -659,8 +832,13 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 					const instruction = core.selectShellFollowUpPrompt(wakeTask, result);
 					result.wakeDisposition = "no-followup";
 					if (instruction) {
+						const prompt = shellResultPrompt(wakeTask, result, instruction);
+						if (!canDeliverWakeNow(ctx)) {
+							enqueueHeldWake({ taskId, attemptId, generation, send: (active) => sendAgentPrompt(active, prompt) }, ctx);
+							return;
+						}
 						try {
-							sendAgentPrompt(ctx, shellResultPrompt(wakeTask, result, instruction));
+							sendAgentPrompt(ctx, prompt);
 							result.wakeDisposition = "delivered";
 						} catch (error: any) {
 							result.wakeDisposition = "failed";
@@ -668,18 +846,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 						}
 					}
 				}
-				await transactTasks((current) => {
-					const persisted = current.find((candidate) => candidate.id === taskId);
-					const historyEntry = persisted?.history?.find((entry: any) => entry.attemptId === attemptId);
-					if (historyEntry) {
-						historyEntry.wakeDisposition = result.wakeDisposition;
-						if (result.wakeError) historyEntry.wakeError = result.wakeError;
-					}
-					if (persisted?.result?.attemptId === attemptId) {
-						persisted.result.wakeDisposition = result.wakeDisposition;
-						if (result.wakeError) persisted.result.wakeError = result.wakeError;
-					}
-				});
+				await persistWakeDisposition(taskId, attemptId, result.wakeDisposition, result.wakeError);
 			}
 		} catch (error: any) {
 			// If even failure persistence fails, the background boundary will
@@ -779,10 +946,27 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		return new Text(text, 0, 0);
 	});
 
+	pi.on("agent_start", () => {
+		lastHeldWakeDispatchedAt = undefined;
+	});
+
+	for (const eventName of ["agent_settled", "agent_end", "session_compact", "session_compact_failed"] as const) {
+		pi.on(eventName as any, (_event: any, ctx: ExtensionContext) => {
+			lastHeldWakeDispatchedAt = undefined;
+			scheduleWakeDrain(ctx, sessionGeneration);
+		});
+	}
+
 	pi.on("session_start", async (_event, ctx) => {
 		activeCtx = ctx;
 		const generation = ++sessionGeneration;
+		clearWakeDrainTimer();
+		const droppedHeldWakes = heldWakes.splice(0);
+		drainRequestedWhileDraining = false;
+		deferredInterruptedWake = false;
+		lastHeldWakeDispatchedAt = undefined;
 		const interrupted = await transactTasks((current) => {
+			markHeldWakesSuppressed(current, droppedHeldWakes);
 			core.expireOverdueTasks(current, new Date());
 			return core.recoverInterruptedTasks(current, new Date(), { isOwnerActive });
 		});
@@ -805,7 +989,12 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		++sessionGeneration;
+		const droppedHeldWakes = heldWakes.splice(0);
+		drainRequestedWhileDraining = false;
+		deferredInterruptedWake = false;
+		lastHeldWakeDispatchedAt = undefined;
 		clearTimers();
+		clearWakeDrainTimer();
 		stopWidgetTick();
 		refreshLoop.stop();
 		if (ctx.hasUI) {
@@ -813,6 +1002,15 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			ctx.ui.setWidget("scheduler", undefined);
 		}
 		activeCtx = undefined;
+		if (droppedHeldWakes.length > 0) {
+			try {
+				await transactTasks((current) => {
+					markHeldWakesSuppressed(current, droppedHeldWakes);
+				});
+			} catch (error: any) {
+				console.error(`Failed to mark held scheduled wakes suppressed on shutdown: ${error?.message ?? String(error)}`);
+			}
+		}
 	});
 
 	pi.registerCommand("schedule", {
