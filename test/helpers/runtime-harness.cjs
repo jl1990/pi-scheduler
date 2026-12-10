@@ -42,7 +42,7 @@ async function harness(root, exec, sandboxOverrides = {}) {
     // Blank imports instead of deleting them so coverage line numbers match the source.
     .replace(/^import .*;$/gm, '')
     .replace('export default function schedulerExtension', 'function schedulerExtension');
-  const events = {}, tools = {}, commands = {}, wakes = [], messages = [], userMessages = [];
+  const events = {}, tools = {}, commands = {}, messageRenderers = {}, wakes = [], messages = [], userMessages = [];
   const context = {
     cwd: root, hasUI: false, isIdle: () => true,
     sessionManager: {getSessionFile: () => path.join(stateDir, 'session.jsonl')},
@@ -51,7 +51,7 @@ async function harness(root, exec, sandboxOverrides = {}) {
     on: (name, fn) => events[name] = fn,
     registerTool: tool => tools[tool.name] = tool,
     registerCommand: (name, command) => commands[name] = command,
-    registerMessageRenderer: () => {},
+    registerMessageRenderer: (type, renderer) => messageRenderers[type] = renderer,
     // Released Pi moves queued user messages into the editor on abort and
     // Alt+Up. Scheduler output must never reach the agent as user input, so
     // any call fails the delivery (and the test) instead of passing silently.
@@ -71,7 +71,7 @@ async function harness(root, exec, sandboxOverrides = {}) {
     require: localRequire, process: {...process, env: {...process.env, PI_SCHEDULER_STATE_FILE: stateFile}},
     console, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
     Cron: localRequire('croner').Cron, randomUUID, homedir: () => stateDir, join: path.join,
-    StringEnum: values => ({enum: values}), Text: class {},
+    StringEnum: values => ({enum: values}), Text: class { constructor(text) { this.text = text; } },
     Type: new Proxy({}, {get: (_, key) => value => key === 'Object' ? {properties: value} : value}),
     ...sandboxOverrides,
     require: trackedRequire,
@@ -81,7 +81,7 @@ async function harness(root, exec, sandboxOverrides = {}) {
   };
   vm.runInNewContext(source + '\nschedulerExtension(pi);', {...sandbox, pi}, {filename: path.join(root, 'extensions/scheduler/index.ts')});
   return {
-    events, tools, commands, wakes, messages, userMessages, stateFile, context,
+    events, tools, commands, messageRenderers, wakes, messages, userMessages, stateFile, context,
     start: () => events.session_start({}, context),
     call: (name, args) => tools[name].execute('test', args, undefined, undefined, context),
     tasks: async () => JSON.parse(await fs.readFile(stateFile, 'utf8')).tasks,
