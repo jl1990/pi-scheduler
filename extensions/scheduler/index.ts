@@ -39,6 +39,8 @@ type HeldWake = {
 	attemptId: string;
 	generation: number;
 	send: (ctx: ExtensionContext) => void;
+	// Called when delivery fails, so the result still reaches the transcript.
+	onUndelivered?: (ctx: ExtensionContext) => void;
 };
 
 function truncateMiddle(text: string | undefined, maxChars: number): string {
@@ -87,31 +89,110 @@ function taskCreatedText(task: ScheduledTask): string {
 	return `Scheduled ${task.action}/${task.type} task${label} ${task.id}${next}: ${core.taskSummary(task)}`;
 }
 
-function shellResultPrompt(task: ScheduledTask, result: Record<string, any>, instruction: string): string {
+function shellResultStatus(result: Record<string, any>): string {
+	if (result.killed) {
+		return result.code !== undefined && result.code !== null && result.code !== 0
+			? `timed out/killed (exit ${result.code})`
+			: "timed out/killed";
+	}
+	return `exit ${result.code ?? "unknown"}`;
+}
+
+function compactStderrPreview(stderr: string | undefined): string | undefined {
+	const trimmed = (stderr ?? "").trim();
+	if (!trimmed) return undefined;
+	const lines = trimmed.split(/\r?\n/);
+	const previewLines = lines.slice(0, 3).map((line) => (line.length > 200 ? `${line.slice(0, 197)}...` : line));
+	if (lines.length > 3) previewLines.push(`... (${lines.length - 3} more line${lines.length - 3 === 1 ? "" : "s"})`);
+	return previewLines.join("\n");
+}
+
+function shellResultPrompt(
+	task: ScheduledTask,
+	result: Record<string, any>,
+	instruction: string,
+	sessionCwd?: string,
+): string {
+	const name = task.name || task.title;
 	const stdout = truncateMiddle(result.stdout ?? "", MAX_PROMPT_OUTPUT_CHARS);
 	const stderr = truncateMiddle(result.stderr ?? "", MAX_PROMPT_OUTPUT_CHARS);
-	return [
-		scheduledPromptHeader(task).trimEnd(),
-		"A scheduled shell command completed.",
-		"",
-		`Command: ${task.command}`,
-		`CWD: ${result.cwd}`,
-		`Exit code: ${result.code}`,
-		`Timed out/killed: ${Boolean(result.killed)}`,
-		"",
-		"STDOUT:",
-		"```",
-		stdout,
-		"```",
-		"",
-		"STDERR:",
-		"```",
-		stderr,
-		"```",
-		"",
-		"Follow-up instruction:",
+	const header = name ? `[Scheduled task ${task.id}] ${name}` : `[Scheduled task ${task.id}]`;
+	const lines = [header, `Command: ${task.command}`];
+
+	if (result.cwd && sessionCwd && result.cwd !== sessionCwd) {
+		lines.push(`CWD: ${result.cwd}`);
+	}
+	if (result.code !== 0 && result.code !== undefined && result.code !== null) {
+		lines.push(`Exit code: ${result.code}`);
+	} else if (result.code !== 0 && !result.killed) {
+		lines.push("Exit code: unknown");
+	}
+	if (result.killed) {
+		lines.push("Timed out/killed: true");
+	}
+
+	if (stdout.trim().length > 0) {
+		lines.push("", "STDOUT:", "```", stdout, "```");
+	}
+	if (stderr.trim().length > 0) {
+		lines.push("", "STDERR:", "```", stderr, "```");
+	}
+
+	lines.push("", "Follow-up instruction:", instruction);
+	return lines.join("\n");
+}
+
+function shellWakeDetails(task: ScheduledTask, result: Record<string, any>, instruction: string): Record<string, any> {
+	const details: Record<string, any> = {
+		kind: "shell-wake",
+		taskId: task.id,
+		label: taskLabel(task),
+		code: result.code,
+		killed: Boolean(result.killed),
 		instruction,
-	].join("\n");
+	};
+	const stderrPreview = compactStderrPreview(result.stderr);
+	if (stderrPreview) details.stderrPreview = stderrPreview;
+	return details;
+}
+
+function renderShellWakeMessage(
+	message: { content: unknown; details?: Record<string, any> },
+	options: { expanded?: boolean; keyHint?: (keybinding: any, description: string) => string },
+	theme: any,
+): Text {
+	const details = message.details ?? {};
+	const badge = theme.fg("accent", theme.bold("scheduled"));
+	const content = typeof message.content === "string" ? message.content : String(message.content ?? "");
+
+	if (options?.expanded) {
+		return new Text(`${badge} ${content}`, 0, 0);
+	}
+
+	const label = details.label || details.taskId || "shell";
+	const failed = Boolean(details.killed) || details.code !== 0;
+	const statusText = shellResultStatus(details);
+	const status = failed ? theme.fg("error", statusText) : theme.fg("muted", statusText);
+	const hint = typeof options?.keyHint === "function"
+		? ` ${theme.fg("dim", `(${options.keyHint("app.tools.expand", "to expand")})`)}`
+		: "";
+	const lines = [`${badge} ${label} ${theme.fg("dim", "·")} ${status}${hint}`];
+
+	if (details.stderrPreview) {
+		const stderrLabel = theme.fg(failed ? "error" : "warning", "stderr:");
+		const indented = String(details.stderrPreview).split("\n").map((line) => `  ${line}`).join("\n");
+		lines.push(`${stderrLabel}\n${indented}`);
+	}
+
+	if (details.instruction) {
+		lines.push(String(details.instruction));
+	}
+
+	return new Text(lines.join("\n"), 0, 0);
+}
+
+function shellFinishedText(taskId: string, result: Record<string, any>, task: ScheduledTask): string {
+	return `🖥️ Scheduled command ${taskId} finished with exit code ${result.code}: ${task.command}`;
 }
 
 function taskLabel(task: ScheduledTask): string {
@@ -510,6 +591,11 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				} catch (error: any) {
 					disposition = "failed";
 					wakeError = String(error?.message ?? error).slice(0, 1000);
+					try {
+						next.onUndelivered?.(ctx);
+					} catch {
+						// The failure is already recorded in history; keep draining.
+					}
 				}
 				await persistWakeDisposition(next.taskId, next.attemptId, disposition, wakeError);
 				// Deliver at most one wake per idle transition so remaining held wakes
@@ -531,8 +617,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	// Wakes are only sent to an idle session (busy-turn wakes are held above), so
 	// this starts a new turn. Never send them as user text: Pi moves queued user
 	// messages into the editor on abort and Alt+Up.
-	function sendAgentPrompt(_ctx: ExtensionContext, prompt: string): void {
-		recordMessage(prompt, undefined, { triggerTurn: true, deliverAs: "followUp" });
+	function sendAgentPrompt(_ctx: ExtensionContext, prompt: string, details?: Record<string, any>): void {
+		recordMessage(prompt, details, { triggerTurn: true, deliverAs: "followUp" });
 	}
 
 	async function deliverInterruptedNotices(ctx: ExtensionContext, generation: number, duringDrain = false): Promise<void> {
@@ -818,26 +904,29 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			}
 			// The completion transaction is the ordering point against cancellation.
 			// Never publish results speculatively while the task is still in flight.
-			if (publishShellResult && isSessionActive(ctx, generation)) {
-				void runInBackground(() => recordMessage(
-					`🖥️ Scheduled command ${taskId} finished with exit code ${result.code}: ${task.command}`,
-					{ task, result },
-				), ctx, generation, `Failed to display scheduled command ${taskId} result`);
-			}
+			let wakeDelivered = false;
 			if (wakeRequested && wakeTask) {
 				result.wakeDisposition = "session-suppressed";
 				if (isSessionActive(ctx, generation)) {
 					const instruction = core.selectShellFollowUpPrompt(wakeTask, result);
 					result.wakeDisposition = "no-followup";
 					if (instruction) {
-						const prompt = shellResultPrompt(wakeTask, result, instruction);
+						const prompt = shellResultPrompt(wakeTask, result, instruction, fallbackCwd);
+						const details = shellWakeDetails(wakeTask, result, instruction);
 						if (!canDeliverWakeNow(ctx)) {
-							enqueueHeldWake({ taskId, attemptId, generation, send: (active) => sendAgentPrompt(active, prompt) }, ctx);
+							// The held wake shows the result when delivered; if delivery fails,
+							// fall back to the passive completion message.
+							enqueueHeldWake({
+								taskId, attemptId, generation,
+								send: (active) => sendAgentPrompt(active, prompt, details),
+								onUndelivered: publishShellResult ? () => recordMessage(shellFinishedText(taskId, result, task!), { task, result }) : undefined,
+							}, ctx);
 							return;
 						}
 						try {
-							sendAgentPrompt(ctx, prompt);
+							sendAgentPrompt(ctx, prompt, details);
 							result.wakeDisposition = "delivered";
+							wakeDelivered = true;
 						} catch (error: any) {
 							result.wakeDisposition = "failed";
 							result.wakeError = String(error?.message ?? error).slice(0, 1000);
@@ -845,6 +934,10 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 					}
 				}
 				await persistWakeDisposition(taskId, attemptId, result.wakeDisposition, result.wakeError);
+			}
+			if (publishShellResult && !wakeDelivered && isSessionActive(ctx, generation)) {
+				void runInBackground(() => recordMessage(shellFinishedText(taskId, result, task!), { task, result }),
+					ctx, generation, `Failed to display scheduled command ${taskId} result`);
 			}
 		} catch (error: any) {
 			// If even failure persistence fails, the background boundary will
@@ -937,6 +1030,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	}
 
 	pi.registerMessageRenderer("scheduled-task", (message, options, theme) => {
+		if (message.details?.kind === "shell-wake") {
+			return renderShellWakeMessage(message, options, theme);
+		}
 		let text = `${theme.fg("accent", theme.bold("scheduled"))} ${message.content}`;
 		if (options.expanded && message.details) {
 			text += `\n${theme.fg("dim", JSON.stringify(message.details, null, 2))}`;
