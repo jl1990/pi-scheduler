@@ -19,6 +19,11 @@ const DEAD_PID = 2147483647;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const iso = (offsetMs) => new Date(Date.now() + offsetMs).toISOString();
 const ok = async () => ({ code: 0, stdout: "", stderr: "" });
+// Expiry deadlines are set before the session starts, so they need room for a
+// slow runner: a deadline that passes during start-up expires the task before
+// any timer is armed. Due timers in these tests are an hour out.
+const EXPIRY_MS = 500;
+const isExpiryTimer = (timer) => timer.delay <= EXPIRY_MS;
 
 function deferred() {
 	let resolve, reject;
@@ -250,13 +255,13 @@ test("rearming stops the previous cron, timeout and expiry handles", async () =>
 
 test("a pending task expires when its expiry timer fires and no longer runs", async () => {
 	const task = makeTask({ due: 3_600_000 });
-	task.expiresAt = iso(60);
+	task.expiresAt = iso(EXPIRY_MS);
 	const x = await runtime({ tasks: [task] });
 	try {
 		await x.h.start();
-		const expiry = x.live().find((timer) => timer.delay <= 60);
+		const expiry = x.live().find(isExpiryTimer);
 		assert.ok(expiry, "an expiry timer is armed");
-		await sleep(80);
+		await sleep(EXPIRY_MS + 50);
 		await x.fire(expiry);
 		const [expired] = await x.h.tasks();
 		assert.equal(expired.status, "expired");
@@ -267,7 +272,7 @@ test("a pending task expires when its expiry timer fires and no longer runs", as
 
 test("stale timers from a finished session do nothing", async () => {
 	const once = makeTask({ due: 3_600_000 });
-	once.expiresAt = iso(40);
+	once.expiresAt = iso(EXPIRY_MS);
 	const cron = makeCron({ due: -1000 });
 	const x = await runtime({ tasks: [once, cron] });
 	try {
@@ -275,7 +280,7 @@ test("stale timers from a finished session do nothing", async () => {
 		const timers = x.live();
 		const cronCallback = x.crons[0].callback;
 		await x.h.events.session_shutdown({}, x.h.context);
-		await sleep(60);
+		await sleep(EXPIRY_MS + 50);
 		for (const timer of timers) await x.fire(timer);
 		cronCallback();
 		await x.h.settle();
@@ -287,12 +292,13 @@ test("stale timers from a finished session do nothing", async () => {
 
 test("an expiry that fires as the session ends leaves the task alone", async () => {
 	const task = makeTask({ due: 3_600_000 });
-	task.expiresAt = iso(40);
+	task.expiresAt = iso(EXPIRY_MS);
 	const x = await runtime({ tasks: [task] });
 	try {
 		await x.h.start();
-		const expiry = x.live().find((timer) => timer.delay <= 40);
-		await sleep(60);
+		const expiry = x.live().find(isExpiryTimer);
+		assert.ok(expiry, "an expiry timer is armed");
+		await sleep(EXPIRY_MS + 50);
 		x.hook = { at: x.txCount + 1, before: () => x.h.events.session_shutdown({}, x.h.context) };
 		await x.fire(expiry);
 		assert.equal((await x.h.tasks())[0].status, "pending");
