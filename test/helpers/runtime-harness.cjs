@@ -73,6 +73,8 @@ async function harness(root, exec, sandboxOverrides = {}) {
     console, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
     Cron: localRequire('croner').Cron, randomUUID, homedir: () => stateDir, join: path.join,
     StringEnum: values => ({enum: values}), Text: class { constructor(text) { this.text = text; } },
+    // Character-based stand-in for pi-tui's terminal-width truncation.
+    truncateToWidth: (text, width, ellipsis = '…') => text.length <= width ? text : text.slice(0, Math.max(0, width - ellipsis.length)) + ellipsis,
     Type: new Proxy({}, {get: (_, key) => value => key === 'Object' ? {properties: value} : value}),
     ...sandboxOverrides,
     require: trackedRequire,

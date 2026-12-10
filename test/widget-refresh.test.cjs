@@ -24,7 +24,7 @@ test("the scheduled actions widget keeps its relative time current (issue #14)",
 	h.context.ui = {
 		setStatus() {},
 		notify() {},
-		setWidget: (_key, lines) => widgets.push(lines),
+		setWidget: (_key, content) => widgets.push(content && content({ requestRender() {} }, {}).render(200)),
 	};
 	try {
 		await h.start();

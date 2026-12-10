@@ -1,6 +1,6 @@
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { Cron } from "croner";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -215,6 +215,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	let sessionGeneration = 0;
 	let stateRevision = -1;
 	let widgetEnabled = true;
+	let widgetCollapsed = false;
 	let renderedWidget: string | undefined;
 	let widgetTick: ReturnType<typeof setInterval> | undefined;
 	let rescheduleAfterRefresh = false;
@@ -319,29 +320,42 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		return tasks.filter((task) => taskBelongsToSession(task, ctx));
 	}
 
-	function setWidgetLines(ctx: ExtensionContext, lines: string[] | undefined, onlyIfChanged: boolean): void {
-		const rendered = lines?.join("\n");
+	type WidgetView = { expanded: string[]; collapsed: string };
+
+	function setWidgetView(ctx: ExtensionContext, view: WidgetView | undefined, onlyIfChanged: boolean): void {
+		const rendered = view && JSON.stringify(view);
 		if (onlyIfChanged && rendered === renderedWidget) return;
 		renderedWidget = rendered;
-		if (lines) ctx.ui.setWidget("scheduler", lines, { placement: "belowEditor" });
-		else ctx.ui.setWidget("scheduler", undefined);
+		if (!view) {
+			ctx.ui.setWidget("scheduler", undefined);
+			return;
+		}
+		// The component reads widgetCollapsed on every render, so a click (Pi's
+		// fullscreen mode routes mouse events to components) toggles it in place.
+		ctx.ui.setWidget("scheduler", () => ({
+			render: (width: number) => (widgetCollapsed ? [view.collapsed] : view.expanded)
+				.map((line) => truncateToWidth(line, width)),
+			invalidate() {},
+			handleMouse(event: { type: string; button: string }) {
+				if (event.type !== "click" || event.button !== "left") return undefined;
+				widgetCollapsed = !widgetCollapsed;
+				return { handled: true };
+			},
+		}), { placement: "belowEditor" });
 	}
 
 	// Callers check ctx.hasUI first (the widget tick is only started with a UI).
 	function updateWidget(ctx: ExtensionContext, onlyIfChanged = false): void {
-		if (!widgetEnabled) {
-			setWidgetLines(ctx, undefined, onlyIfChanged);
+		const pending = widgetEnabled ? core.pendingTasks(visibleTasks(ctx)) : [];
+		if (pending.length === 0) {
+			setWidgetView(ctx, undefined, onlyIfChanged);
 			return;
 		}
 
-		const upcoming = core.pendingTasks(visibleTasks(ctx)).slice(0, 3);
-		if (upcoming.length === 0) {
-			setWidgetLines(ctx, undefined, onlyIfChanged);
-			return;
-		}
-
-		const lines = ["⏰ Scheduled Actions"];
-		for (const task of upcoming) {
+		const count = `⏰ ${pending.length} scheduled`;
+		const expanded = [`${count} ▾`];
+		let collapsed = "";
+		for (const task of pending.slice(0, 3)) {
 			// Enabled pending tasks always have nextRun and runCount; fallbacks cover hand-edited state.
 			/* node:coverage disable */
 			const relative = task.nextRun ? core.formatRelativeTime(task.nextRun) : "no next run";
@@ -350,10 +364,12 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			/* node:coverage enable */
 			const last = task.lastStatus ? ` last=${task.lastStatus}` : "";
 			/* node:coverage disable */
-			lines.push(`  ✓ ${taskLabel(task)} ${task.action}/${task.type} ${when} runs=${task.runCount ?? 0}${last}`);
+			expanded.push(`  ✓ ${taskLabel(task)} ${task.action}/${task.type} ${when} runs=${task.runCount ?? 0}${last}`);
 			/* node:coverage enable */
+			collapsed ||= `${count} ▸ next: ${taskLabel(task)} ${relative}`;
 		}
-		setWidgetLines(ctx, lines, onlyIfChanged);
+		if (pending.length > 3) expanded.push(`  … ${pending.length - 3} more (/schedules)`);
+		setWidgetView(ctx, { expanded, collapsed }, onlyIfChanged);
 	}
 
 	function stopWidgetTick(): void {
@@ -377,8 +393,6 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 
 	function updateStatus(ctx = activeCtx): void {
 		if (!ctx?.hasUI) return;
-		const count = core.pendingTasks(visibleTasks(ctx)).length;
-		ctx.ui.setStatus("scheduler", count ? `⏰ ${count} scheduled` : undefined);
 		updateWidget(ctx);
 	}
 
@@ -1121,7 +1135,6 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		stopWidgetTick();
 		refreshLoop.stop();
 		if (ctx.hasUI) {
-			ctx.ui.setStatus("scheduler", undefined);
 			ctx.ui.setWidget("scheduler", undefined);
 		}
 		activeCtx = undefined;
@@ -1259,17 +1272,25 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("schedule-widget", {
-		description: "Turn the compact scheduled-actions widget on or off for this session",
+		description: "Turn the scheduled-actions widget on or off, or collapse/expand it (also by clicking it)",
 		handler: async (args, ctx) => {
 			const value = args.trim().toLowerCase();
+			let message: string;
 			if (value === "off" || value === "false" || value === "0") widgetEnabled = false;
 			else if (value === "on" || value === "true" || value === "1" || value === "") widgetEnabled = true;
-			else {
-				ctx.ui.notify("Usage: /schedule-widget [on|off]", "warning");
+			else if (value === "collapse" || value === "expand" || value === "toggle") {
+				widgetCollapsed = value === "toggle" ? !widgetCollapsed : value === "collapse";
+			} else {
+				ctx.ui.notify("Usage: /schedule-widget [on|off|collapse|expand|toggle]", "warning");
 				return;
 			}
+			if (value === "collapse" || value === "expand" || value === "toggle") {
+				message = `Schedule widget ${widgetCollapsed ? "collapsed" : "expanded"}`;
+			} else {
+				message = `Schedule widget ${widgetEnabled ? "enabled" : "disabled"}`;
+			}
 			updateStatus(ctx);
-			ctx.ui.notify(`Schedule widget ${widgetEnabled ? "enabled" : "disabled"}`, "info");
+			ctx.ui.notify(message, "info");
 		},
 	});
 
