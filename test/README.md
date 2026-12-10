@@ -16,6 +16,14 @@ The live tests load the extension through Pi, inspect its registered schemas, an
 
 `test/live-wake-invariant.test.cjs` drives real Pi turns: a turn is held busy, a scheduled wake fires, the turn is aborted (Pi's Esc handler) or the queue is edited (Alt+Up), and the test checks that scheduler text never enters Pi's queues or the editor and reaches the model exactly once after the session settles. It also loads `test/fixtures/retry-after-settle.ts`, an extension that retries a turn after awaiting in `agent_settled`. Only the model call is replaced (`agent.prompt` records the messages); no provider is contacted, and no patched Pi build is needed.
 
+`test/live-widget-mouse.test.cjs` mounts the scheduled-actions widget in real pi-tui containers, clicks it through them, and checks that its lines fit the terminal width.
+
 The unit harness fails any test in which the scheduler sends a user message: wakes must always be custom `scheduled-task` messages.
+
+## Coverage
+
+`pnpm test:coverage` runs the unit suite (not the live tests, whose Pi-loaded copy of `index.ts` would distort the numbers) and fails below 100% lines, branches and functions. Code that cannot run is removed; what remains uncoverable (hand-edited or legacy state, cross-process races, the croner child-process fallback) carries a `node:coverage` comment with its reason. CI enforces the gate on Node 26, where those comments count for branches and functions; the lcov reporter still lists ignored branches.
+
+Races around shared state are driven deterministically by wrapping the store through the harness's `require` override (see `test/lifecycle-branches.test.cjs` and `test/interrupted-wake-race.test.cjs`).
 
 These tests do not prove exactly-once wake delivery across crashes, nor do they exercise a real model's response to a wake.

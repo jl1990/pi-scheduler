@@ -97,4 +97,4 @@ function pathToFileURL(file) {
 	return require("node:url").pathToFileURL(file).href;
 }
 
-module.exports = { startLivePi };
+module.exports = { startLivePi, installedPiPackage };
