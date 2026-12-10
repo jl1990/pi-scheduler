@@ -9,7 +9,7 @@ const { randomUUID } = require("node:crypto");
 
 const [root, stateFile, sessionFile] = process.argv.slice(2);
 const source = stripTypeScriptTypes(readFileSync(path.join(root, "extensions/scheduler/index.ts"), "utf8"))
-  .replace(/^import .*;$/gm, "")
+  .replace(/^import .*;$/gm, (line) => ' '.repeat(line.length))
   .replace("export default function schedulerExtension", "function schedulerExtension");
 const localRequire = createRequire(path.join(root, "extensions/scheduler/index.ts"));
 const events = {}, tools = {}, commands = {};
