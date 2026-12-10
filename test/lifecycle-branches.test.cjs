@@ -124,7 +124,8 @@ async function runtime({ tasks = [], exec = ok, ui = false, throwingCron, overri
 		h.context.hasUI = true;
 		h.context.ui = {
 			notify: (message, level) => x.notes.push([message, level]),
-			setWidget: (key, lines) => x.widgets.push(lines),
+			// Records the rendered lines of component widgets (undefined when cleared).
+			setWidget: (key, content) => x.widgets.push(content && content({ requestRender() {} }, {}).render(200)),
 			setStatus: (key, value) => x.statuses.push(value),
 		};
 	}
@@ -717,7 +718,7 @@ test("session start tells the user about tasks that were interrupted before comp
 		const [task] = await x.h.tasks();
 		assert.equal(task.runOwner, undefined);
 		assert.equal(task.status, "pending");
-		assert.ok(x.widgets.some((lines) => lines?.[0] === "⏰ Scheduled Actions"));
+		assert.ok(x.widgets.some((lines) => lines?.[0] === "⏰ 1 scheduled ▾"));
 	} finally { await x.h.close(); }
 });
 
@@ -740,15 +741,15 @@ test("a session that ends during start-up never arms timers or the refresh loop"
 	} finally { await x.h.close(); }
 });
 
-test("shutdown clears the status and widget, stops timers and the refresh loop", async () => {
+test("shutdown clears the widget, stops timers and the refresh loop", async () => {
 	const x = await runtime({ tasks: [makeTask({ due: 3_600_000, message: "pending" })], ui: true });
 	try {
 		await x.h.start();
-		assert.ok(x.statuses.some((status) => /1 scheduled/.test(status)));
+		assert.equal(x.widgets.at(-1)[0], "⏰ 1 scheduled ▾");
 		const timer = x.live()[0];
 		await x.h.events.session_shutdown({}, x.h.context);
-		assert.equal(x.statuses.at(-1), undefined);
 		assert.equal(x.widgets.at(-1), undefined);
+		assert.deepEqual(x.statuses, [], "the count lives in the widget, not the footer");
 		assert.equal(timer.cleared, true);
 	} finally { await x.h.close(); }
 
@@ -802,7 +803,7 @@ test("the widget lists upcoming tasks and can be switched off and on", async () 
 	try {
 		await x.h.start();
 		const lines = x.widgets.findLast((value) => value);
-		assert.equal(lines[0], "⏰ Scheduled Actions");
+		assert.equal(lines[0], "⏰ 1 scheduled ▾");
 		assert.match(lines[1], /Nightly notify\/once in .* runs=3 last=success/);
 
 		await x.h.commands["schedule-widget"].handler("off", x.h.context);
@@ -817,7 +818,7 @@ test("the widget is cleared when nothing is scheduled", async () => {
 	try {
 		await x.h.start();
 		assert.equal(x.widgets.at(-1), undefined);
-		assert.equal(x.statuses.at(-1), undefined);
+		assert.deepEqual(x.statuses, []);
 	} finally { await x.h.close(); }
 });
 

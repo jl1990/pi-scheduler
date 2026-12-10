@@ -28,7 +28,7 @@ Restart Pi or run `/reload`. Ask for a scheduled task in plain language, or try:
 /schedules
 ```
 
-A compact widget shows upcoming tasks below the editor.
+A compact widget below the editor shows how many tasks are scheduled and the next three. It starts expanded; click it (in Pi's default fullscreen mode) or run `/schedule-widget toggle` to collapse it to a single line with the next task.
 
 ## Example: run tests, investigate failures
 
@@ -112,7 +112,7 @@ Completed runs keep a compact history of the latest 10 attempts (timestamps, dur
 /schedule-disable <id-or-prefix>
 /schedule-remove <id-or-prefix>
 /schedule-cleanup
-/schedule-widget [on|off]
+/schedule-widget [on|off|collapse|expand|toggle]
 ```
 
 To create tasks directly:

@@ -48,6 +48,7 @@ const sandbox = {
   console, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
   Cron: localRequire("croner").Cron, randomUUID, homedir: () => path.dirname(stateFile), join: path.join,
   StringEnum: (values) => ({ enum: values }), Text: class {},
+  truncateToWidth: (text) => text,
   Type: new Proxy({}, { get: (_, key) => (value) => key === "Object" ? { properties: value } : value }),
 };
 vm.runInNewContext(source + "\nschedulerExtension(pi);", { ...sandbox, pi }, { filename: path.join(root, "extensions/scheduler/index.ts") });
