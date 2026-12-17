@@ -114,3 +114,25 @@ test("surviving process refresh recovers a crashed owner and an expired deadline
 			} finally { await h.close(); }
 		}
 });
+
+test("two processes racing after a crash deliver one saved wake without repeating the command", async () => {
+	const h = await createMultiprocessHarness(ROOT);
+	try {
+		const owner = h.worker("busy");
+		await owner.call("start", { busy: true });
+		await owner.call("schedule", {
+			action: "shell", schedule: "0.03s", command: shellCommand(h.markerFile), wakeOn: "always",
+		});
+		await waitFor(async () => (await h.tasks()).pendingWakes.length === 1
+			&& !(await fs.readdir(h.dir)).includes("tasks.json.lock"), "completion committed and unlocked");
+		h.crash(owner);
+		await owner.exitPromise;
+		const peers = [h.worker("first"), h.worker("second")];
+		await Promise.all(peers.map(peer => peer.call("start")));
+		await waitFor(async () => (await h.tasks()).tasks[0].result.wakeDisposition === "delivered", "wake acknowledged");
+		const counts = await Promise.all(peers.map(peer => peer.call("wakeCount")));
+		assert.equal(counts[0] + counts[1], 1);
+		assert.deepEqual((await h.tasks()).pendingWakes, []);
+		assert.equal(await fs.readFile(h.markerFile, "utf8"), "run\n");
+	} finally { await h.close(); }
+});

@@ -35,12 +35,14 @@ function execShell(_program, args, options = {}) {
   });
 }
 
+let wakeCount = 0;
 const pi = {
   on: (name, fn) => { events[name] = fn; },
   registerTool: (tool) => { tools[tool.name] = tool; },
   registerCommand: (name, command) => { commands[name] = command; },
   registerMessageRenderer: () => {},
-  sendUserMessage: () => { throw new Error("Scheduler must not send user messages"); }, sendMessage: () => {}, exec: execShell,
+  sendUserMessage: () => { throw new Error("Scheduler must not send user messages"); },
+  sendMessage: (_, options) => { if (options?.triggerTurn) wakeCount++; }, exec: execShell,
 };
 const sandbox = {
   require: localRequire,
@@ -57,7 +59,10 @@ const reply = (id, ok, result) => process.send?.({ id, ok, ...(ok ? { result } :
 process.on("message", async (message) => {
   try {
     let result;
-    if (message.op === "start") result = await events.session_start({}, context);
+    if (message.op === "start") {
+      context.isIdle = () => !message.args?.busy;
+      result = await events.session_start({}, context);
+    } else if (message.op === "wakeCount") result = wakeCount;
     else if (message.op === "schedule") result = await tools.schedule_task.execute("multiprocess", message.args, undefined, undefined, context);
     else if (message.op === "cancel") result = await tools.cancel_scheduled_task.execute("multiprocess", message.args, undefined, undefined, context);
     else if (message.op === "tasks") result = JSON.parse(await fs.readFile(stateFile, "utf8"));

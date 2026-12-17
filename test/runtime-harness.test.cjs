@@ -23,8 +23,8 @@ for (const kind of ["task", "wake", "refresh"]) {
 				if (id === "./task-store.cjs" && kind === "wake") {
 					return { createTaskStore(options) {
 						const store = module.createTaskStore(options);
-						return { ...store, transact: mutator => store.transact(async tasks => {
-							const result = await mutator(tasks);
+						return { ...store, transact: mutator => store.transact(async (tasks, wakes) => {
+							const result = await mutator(tasks, wakes);
 							if (tasks[0]?.history?.[0]?.wakeDisposition === "delivered") {
 								started = true;
 								await gate;
