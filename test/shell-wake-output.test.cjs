@@ -259,7 +259,7 @@ test("failed wake delivery falls back to recording the passive completion messag
 	assert.match(messages[0].message.content, /finished with exit code 0: echo ok/);
 });
 
-async function runHeldShellWake({ failDelivery = false } = {}) {
+async function runHeldShellWake({ failDelivery = false, failFallback = false } = {}) {
 	const timers = controlledTimers();
 	const runtime = await harness(__dirname + "/..", async () => ({ code: 0, stdout: "ok\n", stderr: "", killed: false }), timers.sandbox);
 	let idle = false;
@@ -273,6 +273,7 @@ async function runHeldShellWake({ failDelivery = false } = {}) {
 		await timers.runNext(runtime);
 		const whileBusy = [...runtime.messages];
 		if (failDelivery) runtime.wakes.push = () => { throw new Error("wake queue rejected"); };
+		if (failFallback) runtime.messages.push = () => { throw new Error("transcript rejected"); };
 		idle = true;
 		await runtime.events.agent_settled({ aborted: true }, runtime.context);
 		await timers.runNext(runtime);
@@ -301,4 +302,12 @@ test("a held shell wake that fails to deliver falls back to the passive completi
 	assert.equal(passive.length, 1, "the command result is not silently missing from the transcript");
 	assert.equal(passive[0].options.triggerTurn, false);
 	assert.equal(tasks[0].history[0].wakeDisposition, "failed");
+});
+
+test("a held shell wake whose fallback message also fails is still recorded as failed", async () => {
+	const { messages, tasks } = await runHeldShellWake({ failDelivery: true, failFallback: true });
+
+	assert.equal(messages.length, 0);
+	assert.equal(tasks[0].history[0].wakeDisposition, "failed");
+	assert.match(tasks[0].history[0].wakeError, /wake queue rejected/);
 });

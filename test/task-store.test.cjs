@@ -142,7 +142,7 @@ for (const scenario of ["removed", "replaced", "during-read", "during-write"]) {
 					await fs.rmdir(lockDir);
 				}
 				await store.transact(tasks => tasks.push({ id: 'recovered' }));
-				assert.deepEqual(await store.read(), { tasks: [{ id: 'original' }, { id: 'recovered' }], revision: 2 });
+				assert.deepEqual(await store.read(), { tasks: [{ id: 'original' }, { id: 'recovered' }], pendingWakes: [], revision: 2 });
 			})().catch(error => { console.error(error); process.exitCode = 1; });
 		`;
 		await runNode(script, [modulePath, stateFile, scenario]);
@@ -191,4 +191,59 @@ test("locking survives a host that exposes fs modules through a lazy Proxy", asy
 		})().catch((error) => { console.error(error); process.exit(1); });
 	`;
 	await runNode(script, [modulePath, join(dir, "tasks.json")]);
+});
+
+test("the outbox commits with tasks, survives unrelated writes and rejects malformed records", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "pi-scheduler-outbox-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const stateFile = join(dir, "tasks.json");
+	const store = createTaskStore({ stateFile });
+	const wake = { taskId: "a", attemptId: "run", pid: 123, sessionFile: "/owner", action: "prompt", content: "inspect", createdAt: "2026-01-01T00:00:00.000Z" };
+	await store.transact((tasks, wakes) => {
+		tasks.push({ id: "a" });
+		wakes.push(wake, null, {}, { ...wake, sessionFile: "" }, { ...wake, action: "notify" }, { ...wake, content: 3 },
+			{ ...wake, details: "text" }, { ...wake, details: [1] }, { ...wake, details: null }, { ...wake, fallback: 7 },
+			{ ...wake, createdAt: null }, { ...wake, createdAt: "soon" },
+			{ ...wake, instanceId: null }, { ...wake, instanceId: " " }, { ...wake, instanceId: 7 });
+	});
+	await assert.rejects(store.transact((tasks, wakes) => {
+		tasks.pop();
+		wakes.pop();
+		throw new Error("rollback");
+	}), /rollback/);
+	await store.transact(tasks => tasks.push({ id: "b" }));
+	assert.deepEqual(await store.read(), { tasks: [{ id: "a" }, { id: "b" }], pendingWakes: [wake], revision: 2 });
+});
+
+test("state is private to the user because it holds prompts and command output", { skip: process.platform === "win32" }, async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "pi-scheduler-mode-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const stateFile = join(dir, "state", "tasks.json");
+	const store = createTaskStore({ stateFile });
+	const { stat, chmod } = require("node:fs/promises");
+	await store.transact(tasks => tasks.push({ id: "a" }));
+	assert.equal((await stat(stateFile)).mode & 0o777, 0o600);
+	assert.equal((await stat(join(dir, "state"))).mode & 0o777, 0o700);
+	// A file left readable by an earlier version is tightened by the next write.
+	await chmod(stateFile, 0o664);
+	await store.transact(tasks => tasks.push({ id: "b" }));
+	assert.equal((await stat(stateFile)).mode & 0o777, 0o600);
+});
+
+test("an undated legacy wake starts its retention period on migration and keeps that date", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "pi-scheduler-legacy-wake-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const stateFile = join(dir, "tasks.json");
+	const store = createTaskStore({ stateFile });
+	const legacy = { taskId: "a", attemptId: "run", pid: 123, sessionFile: "/owner", action: "prompt", content: "inspect" };
+	await store.transact((tasks, wakes) => wakes.push(legacy));
+	const before = Date.now();
+	const { pendingWakes: [migrated] } = await store.transact((tasks, wakes) => {
+		assert.equal(wakes.length, 1);
+		assert.ok(Date.parse(wakes[0].createdAt) >= before && Date.parse(wakes[0].createdAt) <= Date.now());
+		wakes[0].instanceId = "new-owner";
+	});
+	const expected = { ...legacy, instanceId: "new-owner", createdAt: migrated.createdAt };
+	assert.deepEqual(JSON.parse(await readFile(stateFile, "utf8")).pendingWakes, [expected]);
+	assert.deepEqual((await store.read()).pendingWakes, [expected]);
 });

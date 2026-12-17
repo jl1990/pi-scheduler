@@ -43,13 +43,13 @@ async function raceRuntime({ insideClaim, afterClaim }) {
 						...store,
 						transact: async (mutator) => {
 							let claim = false;
-							const result = await store.transact((current) => {
+							const result = await store.transact((current, wakes) => {
 								claim = armed && isClaim(current);
 								if (claim) {
 									armed = false;
 									insideClaim?.();
 								}
-								return mutator(current);
+								return mutator(current, wakes);
 							});
 							if (claim) afterClaim?.();
 							return result;

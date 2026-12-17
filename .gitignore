@@ -4,3 +4,14 @@ npm-debug.log*
 *.tmp
 coverage/
 .pi-subagents/
+
+# Agent config and state, and local settings
+.claude/
+.codex/
+.cursor/
+.gemini/
+.windsurf/
+.continue/
+.aider*
+*.local.json
+*.local.*

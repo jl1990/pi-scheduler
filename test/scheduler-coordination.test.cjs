@@ -165,3 +165,15 @@ test("recovery clears a dead owner while preserving a disabled recurring task", 
 	assert.equal(task.status, "pending");
 	assert.ok(task.nextRun);
 });
+
+test("live wake owners are shared by every copy of the module in the process", () => {
+	// Pi evaluates an extension's modules again on each load, so module state
+	// alone is not shared between scheduler instances.
+	const file = require.resolve("../extensions/scheduler/scheduler-coordination.cjs");
+	const first = require(file).liveWakeOwners;
+	delete require.cache[file];
+	try {
+		const second = require(file).liveWakeOwners;
+		assert.equal(second, first);
+	} finally { delete require.cache[file]; }
+});

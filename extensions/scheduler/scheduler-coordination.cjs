@@ -21,7 +21,10 @@ async function refreshSchedulerState(options) {
 		);
 		snapshot = transaction;
 	}
-	return reconcileSnapshot(snapshot, options.currentRevision(), options.install, options.reconcile);
+	const changed = reconcileSnapshot(snapshot, options.currentRevision(), options.install, options.reconcile);
+	// A process may have exited without changing the state revision.
+	await options.recoverWakes?.(snapshot.pendingWakes);
+	return changed;
 }
 
 // Timers have no caller to consume a rejected promise. Keep both the work and
@@ -66,4 +69,8 @@ function createRefreshLoop(options) {
 	return { start, stop, tick };
 }
 
-module.exports = { createRefreshLoop, reconcileSnapshot, refreshSchedulerState, runInBackground };
+// Pi can host multiple scheduler instances in one process, and it evaluates
+// this module again for each of them. Keep their live IDs on the global object.
+const liveWakeOwners = globalThis[Symbol.for("pi-scheduler.liveWakeOwners")] ??= new Set();
+
+module.exports = { liveWakeOwners, createRefreshLoop, reconcileSnapshot, refreshSchedulerState, runInBackground };
