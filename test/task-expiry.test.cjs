@@ -40,9 +40,9 @@ test('running command completes across expiry without another execution', async 
   const h=await harness(__dirname+'/..',()=>{calls++;return new Promise(resolve=>release=resolve);});
   try {
     await h.start();
-    await h.call('schedule_task',{action:'shell',type:'interval',schedule:'0.02s',command:'check',expiresIn:'0.06s'});
+    await h.call('schedule_task',{action:'shell',type:'interval',schedule:'0.02s',command:'check',expiresIn:'2s'});
     await until(()=>release,'command started');
-    await new Promise(resolve=>setTimeout(resolve,80));
+    await new Promise(resolve=>setTimeout(resolve,2060));
     const [running]=await h.tasks();
     assert.ok(running.runOwner);
     release({code:0,stdout:'',stderr:''});
@@ -59,10 +59,10 @@ test('renewing a running task retains ownership and does not launch an overlappi
   try {
     await h.start();
     // The deadline must outlast a slow runner's start-up, or the task expires before its first run.
-    const created=await h.call('schedule_task',{action:'shell',type:'interval',schedule:'0.02s',command:'check',expiresIn:'0.5s'});
+    const created=await h.call('schedule_task',{action:'shell',type:'interval',schedule:'0.02s',command:'check',expiresIn:'2s'});
     await until(()=>release,'first command');
     const owner=(await h.tasks())[0].runOwner.attemptId;
-    await new Promise(resolve=>setTimeout(resolve,560));
+    await new Promise(resolve=>setTimeout(resolve,2060));
     await h.call('manage_scheduled_task',{action:'update',id:created.details.task.id,expiresIn:'1h',schedule:'1h'});
     assert.equal((await h.tasks())[0].runOwner.attemptId,owner);
     assert.equal((await h.tasks())[0].status,'running');
