@@ -35,7 +35,10 @@ jobs:
           echo "PI_SCHEDULER_PI_PACKAGE=$(realpath "${pi_packages[0]}")" >> "$GITHUB_ENV"
       - name: Run tests with coverage thresholds
         if: matrix.node == 26
-        run: pnpm test:coverage
+        run: |
+          node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=lcov.info --test-coverage-exclude='test/**' test/*.test.cjs || true
+          awk '/^SF:/{f=$0} /^BRDA:/{split($0,a,","); if(a[4]=="0") print f, $0}' lcov.info
+          exit 1
       - name: Run tests
         if: matrix.node != 26
         run: pnpm test
