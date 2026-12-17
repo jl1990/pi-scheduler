@@ -168,9 +168,10 @@ test("renewing a deadline while running replaces the old expiry timer", async ()
 	const h = await harness(ROOT, () => { started = true; return gate.promise; });
 	try {
 		await h.start();
-		const created = await h.call("schedule_task", { action: "shell", type: "interval", schedule: "0.02s", command: "check", expiresIn: "0.06s" });
+		const created = await h.call("schedule_task", { action: "shell", type: "interval", schedule: "0.02s", command: "check", expiresIn: "2s" });
 		await until(() => started, "deadline task started");
-		await new Promise((resolve) => setTimeout(resolve, 90));
+		// The deadline must outlast a stalled runner's start-up, or the task expires before its first run.
+		await new Promise((resolve) => setTimeout(resolve, 2060));
 		await h.call("manage_scheduled_task", { action: "update", id: created.details.task.id, expiresIn: "1s", schedule: "1h" });
 		gate.resolve({ code: 0, stdout: "done", stderr: "", killed: false });
 		await until(async () => (await h.tasks())[0]?.runCount === 1, "renewed completion");
@@ -198,10 +199,10 @@ test("a finished once task does not retain an expiry timer", async () => {
 	const h = await harness(ROOT, async () => ({ code: 0, stdout: "done", stderr: "", killed: false }));
 	try {
 		await h.start();
-		await h.call("schedule_task", { action: "shell", type: "once", schedule: "0.02s", command: "check", expiresIn: "0.15s" });
+		await h.call("schedule_task", { action: "shell", type: "once", schedule: "0.02s", command: "check", expiresIn: "2s" });
 		await until(async () => (await h.tasks())[0]?.status === "fired", "once finished");
 		const before = JSON.parse(await fs.readFile(h.stateFile, "utf8")).revision;
-		await new Promise((resolve) => setTimeout(resolve, 220));
+		await new Promise((resolve) => setTimeout(resolve, 2070));
 		const after = JSON.parse(await fs.readFile(h.stateFile, "utf8")).revision;
 		const task = (await h.tasks())[0];
 		assert.equal(task.status, "fired");
