@@ -58,10 +58,11 @@ test('renewing a running task retains ownership and does not launch an overlappi
   const h=await harness(__dirname+'/..',()=>{calls++;return new Promise(resolve=>release=resolve);});
   try {
     await h.start();
-    const created=await h.call('schedule_task',{action:'shell',type:'interval',schedule:'0.02s',command:'check',expiresIn:'0.05s'});
+    // The deadline must outlast a slow runner's start-up, or the task expires before its first run.
+    const created=await h.call('schedule_task',{action:'shell',type:'interval',schedule:'0.02s',command:'check',expiresIn:'0.5s'});
     await until(()=>release,'first command');
     const owner=(await h.tasks())[0].runOwner.attemptId;
-    await new Promise(resolve=>setTimeout(resolve,60));
+    await new Promise(resolve=>setTimeout(resolve,560));
     await h.call('manage_scheduled_task',{action:'update',id:created.details.task.id,expiresIn:'1h',schedule:'1h'});
     assert.equal((await h.tasks())[0].runOwner.attemptId,owner);
     assert.equal((await h.tasks())[0].status,'running');

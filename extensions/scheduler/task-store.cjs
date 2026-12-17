@@ -22,6 +22,18 @@ function createLockFs(base) {
 function ignoreCleanupError() {}
 /* node:coverage enable */
 
+function validWake(wake) {
+	return typeof wake?.taskId === "string" && typeof wake.attemptId === "string"
+		&& typeof wake.sessionFile === "string" && wake.sessionFile.length > 0
+		&& Number.isSafeInteger(wake.pid) && wake.pid > 0
+		&& (wake.instanceId === undefined || (typeof wake.instanceId === "string" && wake.instanceId.trim().length > 0))
+		&& ["prompt", "message", "shell"].includes(wake.action) && typeof wake.content === "string"
+		// These are replayed into Pi and its renderer, so hand-edited state must keep their shape.
+		&& (wake.details === undefined || (typeof wake.details === "object" && wake.details !== null && !Array.isArray(wake.details)))
+		&& (wake.fallback === undefined || typeof wake.fallback === "string")
+		&& (wake.createdAt === undefined || (typeof wake.createdAt === "string" && Number.isFinite(Date.parse(wake.createdAt))));
+}
+
 function createTaskStore(options) {
 	const stateFile = options.stateFile;
 	const sanitize = options.sanitize ?? ((tasks) => tasks);
@@ -31,23 +43,29 @@ function createTaskStore(options) {
 		try {
 			const raw = await readFile(stateFile, "utf8");
 			const parsed = JSON.parse(raw);
+			const pendingWakes = Array.isArray(parsed.pendingWakes) ? parsed.pendingWakes.filter(validWake) : [];
+			// Give undated legacy wakes a full retention period. The next transaction saves the date.
+			for (const wake of pendingWakes) wake.createdAt ??= new Date().toISOString();
 			return {
 				tasks: sanitize(parsed.tasks ?? parsed),
+				pendingWakes,
 				revision: Number.isSafeInteger(parsed.revision) && parsed.revision >= 0 ? parsed.revision : 0,
 			};
 		} catch (error) {
-			if (error?.code === "ENOENT") return { tasks: [], revision: 0 };
+			if (error?.code === "ENOENT") return { tasks: [], pendingWakes: [], revision: 0 };
 			throw error;
 		}
 	}
 
-	async function writeUnlocked(tasks, revision, assertLock) {
-		await mkdir(dirname(stateFile), { recursive: true });
-		const payload = JSON.stringify({ version: 2, revision, updatedAt: new Date().toISOString(), tasks }, null, 2) + "\n";
+	async function writeUnlocked(tasks, pendingWakes, revision, assertLock) {
+		await mkdir(dirname(stateFile), { recursive: true, mode: 0o700 });
+		const payload = JSON.stringify({ version: 2, revision, updatedAt: new Date().toISOString(), tasks, pendingWakes }, null, 2) + "\n";
 		const tmp = `${stateFile}.${process.pid}.${randomUUID()}.tmp`;
 		try {
 			assertLock();
-			await writeFile(tmp, payload, "utf8");
+			// Prompts and command output are private to the user. The rename also
+			// tightens a file that an earlier version left readable by others.
+			await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
 			assertLock();
 			await rename(tmp, stateFile);
 			assertLock();
@@ -60,7 +78,7 @@ function createTaskStore(options) {
 	}
 
 	async function acquireLock(onCompromised) {
-		await mkdir(dirname(stateFile), { recursive: true });
+		await mkdir(dirname(stateFile), { recursive: true, mode: 0o700 });
 		return lockfile.lock(stateFile, {
 			fs: lockFs,
 			realpath: false,
@@ -89,11 +107,11 @@ function createTaskStore(options) {
 			assertLock();
 			const snapshot = await readUnlocked();
 			assertLock();
-			const result = await mutator(snapshot.tasks);
+			const result = await mutator(snapshot.tasks, snapshot.pendingWakes);
 			assertLock();
 			const revision = snapshot.revision + 1;
-			await writeUnlocked(snapshot.tasks, revision, assertLock);
-			return { tasks: snapshot.tasks, revision, result };
+			await writeUnlocked(snapshot.tasks, snapshot.pendingWakes, revision, assertLock);
+			return { ...snapshot, revision, result };
 		} finally {
 			// proper-lockfile already invalidates compromised leases. Releasing one
 			// would raise ERELEASED and hide the original compromise error.
