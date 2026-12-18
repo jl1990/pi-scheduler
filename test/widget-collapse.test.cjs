@@ -2,15 +2,23 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { resolve } = require("node:path");
+const { mkdir, readFile, rm, writeFile } = require("node:fs/promises");
+const { dirname, join, resolve } = require("node:path");
 const { harness } = require("./helpers/runtime-harness.cjs");
 
 const ROOT = resolve(__dirname, "..");
 const WIDTH = 200;
 
 // A Pi UI that records widgets and renders component widgets the way Pi does.
-async function widgetRuntime() {
-	const h = await harness(ROOT, async () => ({ code: 0, stdout: "", stderr: "" }));
+async function widgetRuntime({ stateFile, sessionFile, env = {}, mode = "tui" } = {}) {
+	const { PI_SCHEDULER_WIDGET: _ignoredWidgetEnv, ...baseEnv } = process.env;
+	const sandboxOverrides = stateFile
+		? { process: { ...process, env: { ...baseEnv, PI_SCHEDULER_STATE_FILE: stateFile, ...env } } }
+		: {};
+	const h = await harness(ROOT, async () => ({ code: 0, stdout: "", stderr: "" }), sandboxOverrides);
+	if (stateFile) h.stateFile = stateFile;
+	if (sessionFile) h.context.sessionManager = { getSessionFile: () => sessionFile };
+	h.context.mode = mode;
 	const ui = { widgets: [], statuses: [], notes: [], renders: 0 };
 	const tui = { requestRender: () => { ui.renders += 1; } };
 	h.context.hasUI = true;
@@ -156,3 +164,183 @@ for (const mode of ["rpc", undefined]) {
 		}
 	});
 }
+
+test("PI_SCHEDULER_WIDGET=collapsed starts collapsed on session_start and toggles live", async () => {
+	const first = await widgetRuntime();
+	const sessionFile = first.h.context.sessionManager.getSessionFile();
+	try {
+		await schedule(first.h, "Nightly", "1h");
+		const second = await widgetRuntime({
+			stateFile: first.h.stateFile,
+			sessionFile,
+			env: { PI_SCHEDULER_WIDGET: "COLLAPSED" },
+		});
+		try {
+			assert.equal(second.ui.lines().length, 1);
+			assert.match(second.ui.lines()[0], /^⏰ 1 scheduled ▸ next: Nightly /);
+
+			second.ui.click();
+			assert.equal(second.ui.lines()[0], "⏰ 1 scheduled ▾");
+			assert.equal(second.ui.lines().length, 2);
+
+			await second.h.commands["schedule-widget"].handler("collapse", second.h.context);
+			assert.equal(second.ui.lines().length, 1);
+			await second.h.commands["schedule-widget"].handler("expand", second.h.context);
+			assert.equal(second.ui.lines().length, 2);
+		} finally {
+			await second.h.close();
+		}
+
+		const rpc = await widgetRuntime({
+			stateFile: first.h.stateFile,
+			sessionFile,
+			env: { PI_SCHEDULER_WIDGET: "collapsed" },
+			mode: "rpc",
+		});
+		try {
+			const lines = rpc.ui.current();
+			assert.ok(Array.isArray(lines), "plain lines in rpc mode");
+			assert.equal(lines.length, 1);
+			assert.match(lines[0], /^⏰ 1 scheduled ▸ next: Nightly /);
+		} finally {
+			await rpc.h.close();
+		}
+	} finally {
+		await first.h.close();
+	}
+});
+
+test("PI_SCHEDULER_WIDGET=off starts hidden until /schedule-widget on", async () => {
+	const first = await widgetRuntime();
+	const sessionFile = first.h.context.sessionManager.getSessionFile();
+	try {
+		await schedule(first.h, "Nightly", "1h");
+		const second = await widgetRuntime({
+			stateFile: first.h.stateFile,
+			sessionFile,
+			env: { PI_SCHEDULER_WIDGET: "off" },
+		});
+		try {
+			assert.equal(second.ui.current(), undefined);
+			await second.h.commands["schedule-widget"].handler("on", second.h.context);
+			assert.equal(second.ui.lines()[0], "⏰ 1 scheduled ▾");
+			assert.equal(second.ui.lines().length, 2);
+		} finally {
+			await second.h.close();
+		}
+	} finally {
+		await first.h.close();
+	}
+});
+
+test("/schedule-widget and click toggles persist across restarts in widget.json beside tasks.json", async () => {
+	const first = await widgetRuntime();
+	const sessionFile = first.h.context.sessionManager.getSessionFile();
+	const widgetFile = join(dirname(first.h.stateFile), "widget.json");
+	try {
+		await schedule(first.h, "Nightly", "1h");
+		await first.h.commands["schedule-widget"].handler("collapse", first.h.context);
+		assert.deepEqual(JSON.parse(await readFile(widgetFile, "utf8")), { version: 1, enabled: true, collapsed: true });
+
+		// Fresh session without PI_SCHEDULER_WIDGET starts collapsed from widget.json.
+		const second = await widgetRuntime({ stateFile: first.h.stateFile, sessionFile });
+		try {
+			assert.equal(second.ui.lines().length, 1);
+			assert.match(second.ui.lines()[0], /^⏰ 1 scheduled ▸ next: Nightly /);
+
+			// Clicking expands and persists expanded.
+			second.ui.click();
+			await second.h.settle();
+			assert.deepEqual(JSON.parse(await readFile(widgetFile, "utf8")), { version: 1, enabled: true, collapsed: false });
+		} finally {
+			await second.h.close();
+		}
+
+		// Fresh session picks up the click-expanded state, then disables while collapsed.
+		const third = await widgetRuntime({ stateFile: first.h.stateFile, sessionFile });
+		try {
+			assert.equal(third.ui.lines()[0], "⏰ 1 scheduled ▾");
+			await third.h.commands["schedule-widget"].handler("toggle", third.h.context);
+			await third.h.commands["schedule-widget"].handler("off", third.h.context);
+		} finally {
+			await third.h.close();
+		}
+
+		// Fresh session starts hidden, and /schedule-widget on restores the persisted collapsed state.
+		const fourth = await widgetRuntime({ stateFile: first.h.stateFile, sessionFile });
+		try {
+			assert.equal(fourth.ui.current(), undefined);
+			await fourth.h.commands["schedule-widget"].handler("on", fourth.h.context);
+			assert.equal(fourth.ui.lines().length, 1);
+			assert.match(fourth.ui.lines()[0], /^⏰ 1 scheduled ▸ next: Nightly /);
+		} finally {
+			await fourth.h.close();
+		}
+	} finally {
+		await first.h.close();
+	}
+});
+
+test("PI_SCHEDULER_WIDGET overrides persisted preference on startup while invalid values fall back", async () => {
+	const first = await widgetRuntime();
+	const sessionFile = first.h.context.sessionManager.getSessionFile();
+	const widgetFile = join(dirname(first.h.stateFile), "widget.json");
+	try {
+		await schedule(first.h, "Nightly", "1h");
+		await first.h.commands["schedule-widget"].handler("collapse", first.h.context);
+
+		const expandedOverride = await widgetRuntime({
+			stateFile: first.h.stateFile,
+			sessionFile,
+			env: { PI_SCHEDULER_WIDGET: "expanded" },
+		});
+		try {
+			assert.equal(expandedOverride.ui.lines()[0], "⏰ 1 scheduled ▾");
+		} finally {
+			await expandedOverride.h.close();
+		}
+
+		const invalidEnv = await widgetRuntime({
+			stateFile: first.h.stateFile,
+			sessionFile,
+			env: { PI_SCHEDULER_WIDGET: "bogus" },
+		});
+		try {
+			assert.equal(invalidEnv.ui.lines().length, 1);
+			assert.match(invalidEnv.ui.lines()[0], /^⏰ 1 scheduled ▸ next: Nightly /);
+		} finally {
+			await invalidEnv.h.close();
+		}
+
+		// Invalid env with corrupt widget.json falls back to the expanded default.
+		await writeFile(widgetFile, "{corrupt", "utf8");
+		const fallback = await widgetRuntime({
+			stateFile: first.h.stateFile,
+			sessionFile,
+			env: { PI_SCHEDULER_WIDGET: "bogus" },
+		});
+		try {
+			assert.equal(fallback.ui.lines()[0], "⏰ 1 scheduled ▾");
+		} finally {
+			await fallback.h.close();
+		}
+	} finally {
+		await first.h.close();
+	}
+});
+
+test("a widget preference write failure surfaces in the UI without blocking live toggling", async () => {
+	const { h, ui } = await widgetRuntime();
+	const widgetFile = join(dirname(h.stateFile), "widget.json");
+	try {
+		await schedule(h, "Nightly", "1h");
+		await mkdir(widgetFile);
+		await h.commands["schedule-widget"].handler("collapse", h.context);
+		assert.equal(ui.lines().length, 1);
+		assert.equal(ui.notes.at(-1)[1], "error");
+		assert.match(ui.notes.at(-1)[0], /^Failed to persist schedule widget preference:/);
+	} finally {
+		await rm(widgetFile, { recursive: true, force: true });
+		await h.close();
+	}
+});

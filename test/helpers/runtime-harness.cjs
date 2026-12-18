@@ -68,8 +68,9 @@ async function harness(root, exec, sandboxOverrides = {}) {
     },
     exec,
   };
+  const { PI_SCHEDULER_WIDGET: _ignoredWidgetEnv, ...baseEnv } = process.env;
   const sandbox = {
-    require: localRequire, process: {...process, env: {...process.env, PI_SCHEDULER_STATE_FILE: stateFile}},
+    require: localRequire, process: {...process, env: {...baseEnv, PI_SCHEDULER_STATE_FILE: stateFile}},
     console, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
     Cron: localRequire('croner').Cron, randomUUID, homedir: () => stateDir, join: path.join,
     StringEnum: values => ({enum: values}), Text: class { constructor(text) { this.text = text; } },

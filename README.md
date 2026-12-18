@@ -28,7 +28,7 @@ Restart Pi or run `/reload`. Ask for a scheduled task in plain language, or try:
 /schedules
 ```
 
-A compact widget below the editor shows how many tasks are scheduled and the next three. It starts expanded; click it (in Pi's default fullscreen mode) or run `/schedule-widget toggle` to collapse it to a single line with the next task.
+A compact widget below the editor shows how many tasks are scheduled and the next three. It starts expanded by default; click it (in Pi's default fullscreen mode) or run `/schedule-widget toggle` to collapse it to a single line with the next task. Changes made with `/schedule-widget` or by clicking the widget persist across restarts in `widget.json` beside `tasks.json`. Set `PI_SCHEDULER_WIDGET` to `collapsed`, `expanded`, or `off` to choose the startup mode explicitly.
 
 ## Example: run tests, investigate failures
 
@@ -131,7 +131,7 @@ Task ids accept a unique prefix; an ambiguous prefix is rejected. `::` is option
 
 ## Persistence and recovery
 
-Tasks live in `~/.pi/agent/state/scheduler/tasks.json`. Atomic state transactions and task claims coordinate execution across Pi processes; shared state refreshes every five seconds.
+Tasks live in `~/.pi/agent/state/scheduler/tasks.json` (or `PI_SCHEDULER_STATE_FILE`), and `/schedule-widget` preferences live beside it in `widget.json`. Atomic state transactions and task claims coordinate execution across Pi processes; shared state refreshes every five seconds.
 
 A reported loss of the state lock fails the affected transaction instead of terminating Pi. Background storage failures are contained: failed claims retry after a successful refresh rather than immediately, and attempts unable to save completion or failure are recovered as interrupted once storage is available.
 
@@ -141,6 +141,8 @@ On restart, overdue one-shot and interval tasks run. Cron catches up the most re
 | --- | --- |
 | `PI_SCHEDULER_CATCHUP_WINDOW_H` | `24` hours |
 | `PI_SCHEDULER_CATCHUP_MAX` | `5` tasks per startup; `0` disables cron catch-up |
+
+Set `PI_SCHEDULER_WIDGET` to `collapsed`, `expanded`, or `off` (case-insensitive) to set the widget's startup mode. When set to a valid value, it overrides `widget.json` on startup while `/schedule-widget` and click toggles still work live during the session; unset or unrecognized values fall back to `widget.json`, then `expanded`.
 
 Interrupted executions are recorded as failed: one-shot tasks are not retried, while recurring tasks are rescheduled. For an interrupted one-shot shell attempt, `wakeOn: "failure"` or `"always"` queues a follow-up for the persisted Pi session that actually ran it (even for `cwd` and `global` tasks). If another session recovers the task first, the follow-up stays pending until its owner returns. It uses `failurePrompt`, then `followUpPrompt`, then the default instruction. If the policy does not wake the agent (`never`, `success`, or `change`), the owner instead gets a message in the session without starting a turn, recorded as `wake=notified` in task history. An interruption is not evidence of success or of a changed result. No message is sent when the execution owner cannot be identified.
 

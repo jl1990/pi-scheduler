@@ -24,6 +24,7 @@ const {
 	dueTasks,
 	sanitizeTasks,
 	parseCatchUpOptions,
+	parseWidgetPreference,
 	selectCatchUpCronTasks,
 	recoverInterruptedTasks,
 	taskMatchesScope,
@@ -468,6 +469,19 @@ test("catch-up options validate environment overrides", () => {
 		parseCatchUpOptions({ PI_SCHEDULER_CATCHUP_WINDOW_H: "  ", PI_SCHEDULER_CATCHUP_MAX: "  " }),
 		{ windowHours: 24, maxFire: 5 },
 	);
+});
+
+test("widget preference environment variable accepts collapsed, expanded, and off case-insensitively", () => {
+	assert.equal(parseWidgetPreference(), undefined);
+	assert.equal(parseWidgetPreference({}), undefined);
+	assert.equal(parseWidgetPreference({ PI_SCHEDULER_WIDGET: "" }), undefined);
+	assert.equal(parseWidgetPreference({ PI_SCHEDULER_WIDGET: "  " }), undefined);
+	assert.equal(parseWidgetPreference({ PI_SCHEDULER_WIDGET: "invalid" }), undefined);
+	assert.equal(parseWidgetPreference({ PI_SCHEDULER_WIDGET: 123 }), undefined);
+	assert.deepEqual(parseWidgetPreference({ PI_SCHEDULER_WIDGET: "collapsed" }), { enabled: true, collapsed: true });
+	assert.deepEqual(parseWidgetPreference({ PI_SCHEDULER_WIDGET: "  COLLAPSED " }), { enabled: true, collapsed: true });
+	assert.deepEqual(parseWidgetPreference({ PI_SCHEDULER_WIDGET: "Expanded" }), { enabled: true, collapsed: false });
+	assert.deepEqual(parseWidgetPreference({ PI_SCHEDULER_WIDGET: "OFF" }), { enabled: false, collapsed: false });
 });
 
 test("catch-up selects only due pending cron tasks and uses the latest missed occurrence", () => {
