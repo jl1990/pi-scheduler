@@ -33,8 +33,15 @@ jobs:
             exit 1
           fi
           echo "PI_SCHEDULER_PI_PACKAGE=$(realpath "${pi_packages[0]}")" >> "$GITHUB_ENV"
+      # Works around a Node limitation; it does not make the merge correct.
+      # Node merges the per-process coverage files in directory order and the
+      # result depends on that order. The runner's ext4 /tmp lists them in a
+      # different order each run, which dropped a covered branch in about one
+      # run in three. tmpfs lists them in a stable order.
       - name: Run tests with coverage thresholds
         if: matrix.node == 26
+        env:
+          TMPDIR: /dev/shm
         run: pnpm test:coverage
       - name: Run tests
         if: matrix.node != 26

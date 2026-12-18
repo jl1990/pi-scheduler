@@ -24,6 +24,8 @@ The unit harness fails any test in which the scheduler sends a user message: wak
 
 `pnpm test:coverage` runs the unit suite (not the live tests, whose Pi-loaded copy of `index.ts` would distort the numbers) and fails below 100% lines, branches and functions. Code that cannot run is removed; what remains uncoverable (hand-edited or legacy state, cross-process races, the croner child-process fallback) carries a `node:coverage` comment with its reason. CI enforces the gate on Node 26, where those comments count for branches and functions; the lcov reporter still lists ignored branches.
 
+Node merges the coverage files of each test process in directory order, and the merged branch count depends on that order. If your temporary directory is on ext4, a run can report a covered branch as missing. Put it on tmpfs to get a stable result, as CI does: `TMPDIR=/dev/shm pnpm test:coverage`.
+
 Races around shared state are driven deterministically by wrapping the store through the harness's `require` override (see `test/lifecycle-branches.test.cjs` and `test/interrupted-wake-race.test.cjs`).
 
 These tests do not prove exactly-once wake delivery across crashes, nor do they exercise a real model's response to a wake.
