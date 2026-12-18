@@ -403,6 +403,7 @@ function createScheduledTask(input, nowValue = new Date(), idFn = generateId) {
 	const enabled = input.enabled === undefined ? true : Boolean(input.enabled);
 	const hasShellPrompt = Boolean(input.followUpPrompt || input.successPrompt || input.failurePrompt);
 	if (input.stopOn !== undefined && action !== "shell") throw new Error("stopOn is only supported for shell scheduled tasks");
+	if (input.quiet !== undefined && action !== "shell") throw new Error("quiet is only supported for shell scheduled tasks");
 
 	const task = {
 		id: idFn(now),
@@ -452,6 +453,7 @@ function createScheduledTask(input, nowValue = new Date(), idFn = generateId) {
 		if (failurePrompt) task.failurePrompt = failurePrompt;
 		task.wakeOn = normalizeWakeOn(input.wakeOn, hasShellPrompt);
 		task.stopOn = normalizeStopOn(input.stopOn);
+		if (input.quiet !== undefined) task.quiet = Boolean(input.quiet);
 	} else if (action === "message") {
 		if (!message) throw new Error("message is required for message scheduled tasks");
 		task.message = message;
@@ -578,8 +580,11 @@ function normalizeTask(task, nowValue = new Date()) {
 			migrated.lastStatus = "error";
 			migrated.lastError = error.message;
 		}
+		if (typeof task.quiet === "boolean") migrated.quiet = task.quiet;
+		else delete migrated.quiet;
 	} else {
 		delete migrated.stopOn;
+		delete migrated.quiet;
 	}
 
 	return migrated;
@@ -780,6 +785,7 @@ function updateScheduledTask(tasks, idOrPrefix, updates = {}, nowValue = new Dat
 
 	const nextAction = updates.action !== undefined ? normalizeAction(updates.action) : task.action;
 	if (updates.stopOn !== undefined && nextAction !== "shell") throw new Error("stopOn is only supported for shell scheduled tasks");
+	if (updates.quiet !== undefined && nextAction !== "shell") throw new Error("quiet is only supported for shell scheduled tasks");
 	if (nextAction !== task.action) task.executionRevision = randomUUID();
 	if (updates.action !== undefined) task.action = nextAction;
 	if (updates.type !== undefined) task.type = normalizeType(updates.type);
@@ -836,7 +842,11 @@ function updateScheduledTask(tasks, idOrPrefix, updates = {}, nowValue = new Dat
 		task.stopOn = normalizeStopOn(updates.stopOn);
 		delete task.stopReason;
 	}
-	if (updates.action !== undefined && task.action !== "shell") delete task.stopOn;
+	if (updates.quiet !== undefined) task.quiet = Boolean(updates.quiet);
+	if (updates.action !== undefined && task.action !== "shell") {
+		delete task.stopOn;
+		delete task.quiet;
+	}
 	if (updates.prompt !== undefined) task.prompt = compactSpaces(updates.prompt);
 	if (updates.message !== undefined) task.message = compactSpaces(updates.message);
 	if (updates.command !== undefined) {
@@ -1065,6 +1075,11 @@ function hasShellFollowUpPrompt(task) {
 	return Boolean(task.followUpPrompt || task.successPrompt || task.failurePrompt);
 }
 
+function isShellTaskQuiet(task) {
+	if (typeof task.quiet === "boolean") return task.quiet;
+	return normalizeWakeOn(task.wakeOn, hasShellFollowUpPrompt(task)) !== "always";
+}
+
 function shouldWakeForShellResult(task, result) {
 	if (!hasShellFollowUpPrompt(task) && !task.wakeOn) return false;
 	const wakeOn = normalizeWakeOn(task.wakeOn, hasShellFollowUpPrompt(task));
@@ -1212,6 +1227,7 @@ module.exports = {
 	shouldWakeForShellResult,
 	shouldWakeForInterruptedShell,
 	selectShellFollowUpPrompt,
+	isShellTaskQuiet,
 	formatAbsoluteTime,
 	formatRelativeTime,
 	formatTaskLine,

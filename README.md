@@ -50,7 +50,7 @@ Ask Pi to schedule this, or use these arguments with its `schedule_task` tool:
 
 Use a test command that finishes rather than entering watch mode. Every five minutes, the scheduler runs it and captures the result:
 
-- **Pass:** no agent turn. Pi may still show execution notifications and result messages.
+- **Pass:** no agent turn and no start or completion notices (runs still update the widget and task history; pass `quiet: false` to restore notices).
 - **Non-zero exit or timeout:** wake the agent with stdout/stderr to investigate.
 - **Ten executions:** disable the task automatically.
 
@@ -69,6 +69,7 @@ Use `expiresIn: "2h"` to stop starting new runs after two hours. The absolute de
 | Scope | `session` (default): creating session; `cwd`: sessions in the same project directory; `global`: any session |
 | Limits | `maxRuns` caps executions; `timeoutMs` bounds each shell command; `expiresIn` sets a positive lifetime (for example `2h`) |
 | `stopOn` | For shell actions, stop recurrence after `success`, `failure`, or `never` (default) |
+| `quiet` | For shell actions, suppress start notifications and non-waking completion notices; defaults to `true` when `wakeOn` is not `always` |
 | `backoff` | Interval-only `{ "factor": 2, "maxInterval": "15m" }` grows the delay after each execution, up to the cap |
 
 Backoff applies to every outcome and persists across restarts. Updating the schedule or backoff, or explicitly enabling a task, resets the delay to the base interval. Set `backoff: null` to return to a fixed interval; remove it explicitly when switching to cron or once. Execution limits still count runs normally.
@@ -86,6 +87,8 @@ Cron uses `croner`; six-field expressions with seconds are recommended. Malforme
 | `change` | After the first run, when stdout, stderr, exit status, or killed/timeout state changes |
 
 Use `successPrompt` or `failurePrompt` for outcome-specific instructions, or `followUpPrompt` for either outcome. The wake policy is checked first. Without an explicit policy, supplying a prompt defaults to `always`; otherwise the default is `never`. An explicit matching policy without a custom prompt uses a default review instruction.
+
+Shell tasks with `wakeOn` other than `always` run quietly by default: neither the start notification nor the non-waking completion message is emitted, so repeated polling runs do not grow session context or scrollback. Run history (`list_scheduled_tasks` with `includeHistory: true`), the scheduler widget, and waking runs are unaffected. Pass `quiet: false` to opt back into start and completion notices, or `quiet: true` on a `wakeOn: "always"` task to suppress the start notification.
 
 When a wake fires while the agent is busy, the scheduler holds it until the turn settles and the session is idle rather than pushing it into Pi's follow-up queue, so aborting a turn (Esc or `ctx.abort()`) or editing queued drafts with Alt+Up cannot move a scheduled wake into the input editor or discard it. Held wakes are recorded as `pending` until handed to an idle session. A clean shutdown or session switch discards the held wakes and marks them `session-suppressed`. If the scheduler cannot save that suppression before Pi exits, the wake is delivered when the session resumes.
 

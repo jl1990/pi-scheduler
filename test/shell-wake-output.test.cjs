@@ -224,12 +224,13 @@ test("clean exit 0 with non-empty stderr keeps stderr in prompt and previews it 
 	assert.match(stripTags(expanded.text), /warn line 5/);
 });
 
-test("non-waking shell run still records the passive completion message", async () => {
+test("non-waking shell run with quiet: false records the passive completion message", async () => {
 	const { messages } = await runShellWake({
 		taskInput: {
-			name: "Silent ping",
+			name: "Verbose ping",
 			command: "echo ok",
 			wakeOn: "never",
+			quiet: false,
 			followUpPrompt: undefined,
 		},
 		execResult: { code: 0, stdout: "ok\n", stderr: "", killed: false },
