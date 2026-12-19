@@ -12,6 +12,7 @@ const core = require("./scheduler-core.cjs");
 const lifecycle = require("./scheduler-lifecycle.cjs");
 const coordination = require("./scheduler-coordination.cjs");
 const { createTaskStore } = require("./task-store.cjs");
+const { createWidgetStore } = require("./widget-store.cjs");
 
 const ACTIONS = ["notify", "prompt", "shell", "message"] as const;
 const TYPES = ["once", "interval", "cron"] as const;
@@ -242,6 +243,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	let deferredInterruptedWake = false;
 	let lastHeldWakeDispatchedAt: number | undefined;
 	const store = createTaskStore({ stateFile: STATE_FILE, sanitize: core.sanitizeTasks });
+	const widgetStore = createWidgetStore({ stateFile: STATE_FILE });
 
 	function isOwnerActive(owner: Record<string, any> | undefined): boolean {
 		return !(owner?.pid === process.pid && abandonedAttempts.has(owner?.attemptId)) && isRunOwnerActive(owner);
@@ -335,6 +337,16 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 
 	type WidgetView = { expanded: string[]; collapsed: string };
 
+	function persistWidgetPreference(ctx: ExtensionContext, generation: number): Promise<void> {
+		const preference = { enabled: widgetEnabled, collapsed: widgetCollapsed };
+		return runInBackground(
+			() => widgetStore.write(preference),
+			ctx,
+			generation,
+			"Failed to persist schedule widget preference",
+		);
+	}
+
 	function setWidgetView(ctx: ExtensionContext, view: WidgetView | undefined, onlyIfChanged: boolean): void {
 		const rendered = view && JSON.stringify(view);
 		if (onlyIfChanged && rendered === renderedWidget) return;
@@ -357,6 +369,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			handleMouse(event: { type: string; button: string }) {
 				if (event.type !== "click" || event.button !== "left") return undefined;
 				widgetCollapsed = !widgetCollapsed;
+				void persistWidgetPreference(ctx, sessionGeneration);
 				return { handled: true };
 			},
 		}), { placement: "belowEditor" });
@@ -1158,6 +1171,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		drainRequestedWhileDraining = false;
 		deferredInterruptedWake = false;
 		lastHeldWakeDispatchedAt = undefined;
+		const widgetPreference = core.parseWidgetPreference(process.env)
+			?? await widgetStore.read()
+			?? { enabled: true, collapsed: false };
 		const { interrupted, pending } = await transactTasks((current, wakes) => {
 			// Only this instance can have left an unacknowledged wake on a session switch.
 			const leaked = wakes.filter(wake => wake.pid === process.pid && wake.instanceId === instanceId);
@@ -1178,6 +1194,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			);
 		}
 
+		widgetEnabled = widgetPreference.enabled;
+		widgetCollapsed = widgetPreference.collapsed;
 		rescheduleAll(generation);
 		startWidgetTick(ctx, generation);
 		startStateRefresh(generation);
@@ -1354,6 +1372,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			}
 			updateStatus(ctx);
 			ctx.ui.notify(message, "info");
+			await persistWidgetPreference(ctx, sessionGeneration);
 		},
 	});
 

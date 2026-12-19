@@ -662,6 +662,14 @@ function parseCatchUpOptions(env = {}) {
 	return { windowHours, maxFire };
 }
 
+function parseWidgetPreference(env = {}) {
+	const raw = typeof env.PI_SCHEDULER_WIDGET === "string" ? env.PI_SCHEDULER_WIDGET.trim().toLowerCase() : "";
+	if (raw === "collapsed") return { enabled: true, collapsed: true };
+	if (raw === "expanded") return { enabled: true, collapsed: false };
+	if (raw === "off") return { enabled: false, collapsed: false };
+	return undefined;
+}
+
 function latestMissedCronRun(task, now) {
 	const persistedNext = Date.parse(task.nextRun ?? task.dueAt ?? "");
 	if (!Number.isFinite(persistedNext) || persistedNext > now.getTime()) return undefined;
@@ -1217,6 +1225,7 @@ module.exports = {
 	expireOverdueTasks,
 	dueTasks,
 	parseCatchUpOptions,
+	parseWidgetPreference,
 	selectCatchUpCronTasks,
 	hasUnfinishedAttempt,
 	recoverInterruptedTasks,
