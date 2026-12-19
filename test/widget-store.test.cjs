@@ -160,3 +160,24 @@ test("flush waits for queued writes and never rejects", async () => {
 		await rm(dir, { recursive: true, force: true });
 	}
 });
+
+test("a widget.json that holds something else, such as another instance's tasks, is never overwritten", async () => {
+	const dir = await makeTempDir();
+	try {
+		// Another Pi uses /dir/widget.json as its task state; this one uses /dir/tasks.json.
+		const otherTasks = "{\n  \"revision\": 3,\n  \"tasks\": [{\"id\": \"task_keep\"}]\n}\n";
+		await writeFile(join(dir, "widget.json"), otherTasks);
+		const store = createWidgetStore({ stateFile: join(dir, "tasks.json") });
+		await assert.rejects(store.write({ enabled: true, collapsed: true }), /not a widget preference/);
+		assert.equal(await readFile(join(dir, "widget.json"), "utf8"), otherTasks);
+		assert.deepEqual((await readdir(dir)).sort(), ["widget.json"], "no temp file left behind");
+		assert.equal(await store.read(), undefined);
+
+		// A file that is not JSON at all is a damaged preference, so it can be replaced.
+		await writeFile(join(dir, "widget.json"), "{oops");
+		await store.write({ enabled: true, collapsed: true });
+		assert.deepEqual(await store.read(), { enabled: true, collapsed: true });
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});

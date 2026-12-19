@@ -12,6 +12,29 @@ function parseStoredPreference(value) {
 	return { enabled: value.enabled, collapsed: value.collapsed };
 }
 
+const PREFERENCE_KEYS = new Set(["version", "enabled", "collapsed"]);
+
+// Another Pi may use a file named widget.json as its task state. Only replace
+// what is missing, unreadable as JSON, or shaped like a widget preference.
+async function assertReplaceable(file) {
+	let raw;
+	try {
+		raw = await readFile(file, "utf8");
+	} catch (error) {
+		if (error.code === "ENOENT") return;
+		throw error;
+	}
+	let value;
+	try {
+		value = JSON.parse(raw);
+	} catch {
+		return;
+	}
+	const isPreference = value && typeof value === "object" && !Array.isArray(value)
+		&& Object.keys(value).every((key) => PREFERENCE_KEYS.has(key));
+	if (!isPreference) throw new Error(`Refusing to overwrite ${file}: it is not a widget preference`);
+}
+
 function createWidgetStore(options) {
 	// A state file that is itself named widget.json must not be overwritten.
 	// Compared case-insensitively for file systems that ignore case.
@@ -47,6 +70,7 @@ function createWidgetStore(options) {
 		}, null, 2) + "\n";
 		const tmp = `${widgetFile}.${process.pid}.${randomUUID()}.tmp`;
 		try {
+			await assertReplaceable(widgetFile);
 			await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
 			await rename(tmp, widgetFile);
 		} catch (error) {
