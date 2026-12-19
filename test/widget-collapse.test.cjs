@@ -4,13 +4,13 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { mkdir, readFile, rm, writeFile } = require("node:fs/promises");
 const { dirname, join, resolve } = require("node:path");
-const { harness } = require("./helpers/runtime-harness.cjs");
+const { harness, until } = require("./helpers/runtime-harness.cjs");
 
 const ROOT = resolve(__dirname, "..");
 const WIDTH = 200;
 
 // A Pi UI that records widgets and renders component widgets the way Pi does.
-async function widgetRuntime({ stateFile, sessionFile, env = {}, mode = "tui" } = {}) {
+async function widgetRuntime({ stateFile, sessionFile, env = {}, mode = "tui", reason, start = true } = {}) {
 	const { PI_SCHEDULER_WIDGET: _ignoredWidgetEnv, ...baseEnv } = process.env;
 	const sandboxOverrides = stateFile
 		? { process: { ...process, env: { ...baseEnv, PI_SCHEDULER_STATE_FILE: stateFile, ...env } } }
@@ -33,7 +33,7 @@ async function widgetRuntime({ stateFile, sessionFile, env = {}, mode = "tui" } 
 	ui.current = () => ui.widgets.at(-1)?.component;
 	ui.lines = (width = WIDTH) => ui.current()?.render(width);
 	ui.click = (button = "left", type = "click") => ui.current().handleMouse({ type, button, x: 0, y: 0 });
-	await h.start();
+	if (start) await h.events.session_start(reason ? { reason } : {}, h.context);
 	return { h, ui };
 }
 
@@ -342,5 +342,109 @@ test("a widget preference write failure surfaces in the UI without blocking live
 	} finally {
 		await rm(widgetFile, { recursive: true, force: true });
 		await h.close();
+	}
+});
+
+test("shutdown waits for a click's background save so a reloaded extension reads the new mode", async () => {
+	const { h, ui } = await widgetRuntime();
+	const widgetFile = join(dirname(h.stateFile), "widget.json");
+	try {
+		await schedule(h, "Nightly", "1h");
+		ui.click();
+		await h.events.session_shutdown({}, h.context);
+		assert.deepEqual(JSON.parse(await readFile(widgetFile, "utf8")), { version: 1, enabled: true, collapsed: true });
+	} finally {
+		await h.close();
+	}
+});
+
+test("a session that starts while shutdown waits for the widget save keeps its context", async () => {
+	const { h, ui } = await widgetRuntime();
+	try {
+		await schedule(h, "Nightly", "1h");
+		ui.click();
+		const shutdown = h.events.session_shutdown({}, h.context);
+		const start = h.events.session_start({}, h.context);
+		await Promise.all([shutdown, start]);
+
+		await h.call("schedule_task", { action: "notify", type: "once", schedule: "0.02s", message: "still here", scope: "session" });
+		await until(() => ui.notes.some(([message]) => message.includes("still here")), "notify delivered to the new session");
+	} finally {
+		await h.close();
+	}
+});
+
+// Pi builds a new extension instance on /new, /resume, /fork and /reload, so
+// these tests start a second instance over the same state, as Pi does.
+async function switchTo(previous, reason, env = {}) {
+	const sessionFile = previous.h.context.sessionManager.getSessionFile();
+	await previous.h.events.session_shutdown({ reason }, previous.h.context);
+	return widgetRuntime({ stateFile: previous.h.stateFile, sessionFile, env, reason });
+}
+
+for (const reason of ["new", "resume", "fork"]) {
+	test(`a /${reason} session switch keeps the live widget mode instead of re-applying PI_SCHEDULER_WIDGET`, async () => {
+		const seed = await widgetRuntime();
+		await schedule(seed.h, "Nightly", "1h");
+		await seed.h.commands["schedule-widget"].handler("expand", seed.h.context);
+		const env = { PI_SCHEDULER_WIDGET: "off" };
+		const started = await widgetRuntime({ stateFile: seed.h.stateFile, sessionFile: seed.h.context.sessionManager.getSessionFile(), env, reason: "startup" });
+		let next;
+		try {
+			assert.equal(started.ui.current(), undefined, "hidden at startup despite widget.json");
+			// Without a toggle, the switch keeps the environment's mode, not the older file.
+			next = await switchTo(started, reason, env);
+			assert.equal(next.ui.current(), undefined, "still hidden after the switch");
+			await next.h.commands["schedule-widget"].handler("on", next.h.context);
+			const after = await switchTo(next, reason, env);
+			try {
+				assert.ok(after.ui.lines().length >= 1, "the live choice survives the next switch");
+			} finally {
+				await after.h.close();
+			}
+		} finally {
+			await next?.h.close();
+			await started.h.close();
+			await seed.h.close();
+		}
+	});
+}
+
+test("/reload re-applies PI_SCHEDULER_WIDGET like a fresh start", async () => {
+	const env = { PI_SCHEDULER_WIDGET: "collapsed" };
+	const seed = await widgetRuntime();
+	await schedule(seed.h, "Nightly", "1h");
+	const started = await widgetRuntime({ stateFile: seed.h.stateFile, sessionFile: seed.h.context.sessionManager.getSessionFile(), env, reason: "startup" });
+	try {
+		await started.h.commands["schedule-widget"].handler("expand", started.h.context);
+		const reloaded = await switchTo(started, "reload", env);
+		try {
+			assert.equal(reloaded.ui.lines().length, 1, "collapsed again after /reload");
+		} finally {
+			await reloaded.h.close();
+		}
+	} finally {
+		await started.h.close();
+		await seed.h.close();
+	}
+});
+
+test("the widget mode applies even when the rest of the first session_start fails", async () => {
+	const seed = await widgetRuntime();
+	await schedule(seed.h, "Nightly", "1h");
+	await seed.h.commands["schedule-widget"].handler("collapse", seed.h.context);
+	const tasks = await readFile(seed.h.stateFile, "utf8");
+	await rm(seed.h.stateFile);
+	await mkdir(seed.h.stateFile);
+	const { h, ui } = await widgetRuntime({ stateFile: seed.h.stateFile, sessionFile: seed.h.context.sessionManager.getSessionFile(), start: false });
+	try {
+		await assert.rejects(h.events.session_start({}, h.context));
+		await rm(h.stateFile, { recursive: true });
+		await writeFile(h.stateFile, tasks);
+		await h.events.session_start({}, h.context);
+		assert.equal(ui.lines().length, 1, "collapsed from widget.json on the retried start");
+	} finally {
+		await h.close();
+		await seed.h.close();
 	}
 });

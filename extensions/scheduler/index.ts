@@ -339,6 +339,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 
 	function persistWidgetPreference(ctx: ExtensionContext, generation: number): Promise<void> {
 		const preference = { enabled: widgetEnabled, collapsed: widgetCollapsed };
+		widgetStore.remember(preference);
 		return runInBackground(
 			() => widgetStore.write(preference),
 			ctx,
@@ -1169,7 +1170,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		});
 	}
 
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", async (event, ctx) => {
 		coordination.liveWakeOwners.add(instanceId);
 		activeCtx = ctx;
 		const generation = ++sessionGeneration;
@@ -1178,9 +1179,17 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		drainRequestedWhileDraining = false;
 		deferredInterruptedWake = false;
 		lastHeldWakeDispatchedAt = undefined;
-		const widgetPreference = core.parseWidgetPreference(process.env)
+		// Pi launch and /reload resolve the mode from the environment, then
+		// widget.json; a session switch in the same process keeps the live mode.
+		const switching = event?.reason === "new" || event?.reason === "resume" || event?.reason === "fork";
+		const widgetPreference = (switching ? widgetStore.live() : undefined)
+			?? core.parseWidgetPreference(process.env)
 			?? await widgetStore.read()
 			?? { enabled: true, collapsed: false };
+		// Apply it before anything else can fail or supersede this start.
+		widgetEnabled = widgetPreference.enabled;
+		widgetCollapsed = widgetPreference.collapsed;
+		widgetStore.remember(widgetPreference);
 		const { interrupted, pending } = await transactTasks((current, wakes) => {
 			// Only this instance can have left an unacknowledged wake on a session switch.
 			const leaked = wakes.filter(wake => wake.pid === process.pid && wake.instanceId === instanceId);
@@ -1201,8 +1210,6 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			);
 		}
 
-		widgetEnabled = widgetPreference.enabled;
-		widgetCollapsed = widgetPreference.collapsed;
 		rescheduleAll(generation);
 		startWidgetTick(ctx, generation);
 		startStateRefresh(generation);
@@ -1234,6 +1241,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				console.error(`Failed to mark held scheduled wakes suppressed on shutdown: ${error?.message ?? String(error)}`);
 			}
 		}
+		// Last, so the teardown above stays synchronous: a reload starts a new
+		// store with its own queue, and it must read the last click.
+		await widgetStore.flush();
 		if (generation === sessionGeneration) coordination.liveWakeOwners.delete(instanceId);
 	});
 
@@ -1529,7 +1539,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			timeoutMs: Type.Optional(Type.Number({ minimum: 1000 })),
 			wakeOn: Type.Optional(StringEnum(WAKE_ON)),
 			stopOn: Type.Optional(StringEnum(STOP_ON)),
-			quiet: Type.Optional(Type.Boolean()),
+			quiet: Type.Optional(Type.Union([Type.Boolean(), Type.Null()], { description: "null removes the override so the wakeOn-based default applies." })),
 			followUpPrompt: Type.Optional(Type.String()),
 			successPrompt: Type.Optional(Type.String()),
 			failurePrompt: Type.Optional(Type.String()),

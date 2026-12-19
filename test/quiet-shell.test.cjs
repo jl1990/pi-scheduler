@@ -269,6 +269,43 @@ test("failed wake delivery on a quiet task still falls back to recording the com
 	}
 });
 
+test("quiet must be a boolean or null, so a string like \"false\" is rejected instead of read as true", () => {
+	const now = new Date("2026-12-19T12:00:00Z");
+	for (const quiet of ["false", 0, 1, "yes"]) {
+		assert.throws(() => core.createScheduledTask({ action: "shell", schedule: "5m", command: "check", quiet }, now), /quiet must be true, false or null/);
+	}
+	const tasks = [core.createScheduledTask({ action: "shell", type: "interval", schedule: "5m", command: "check" }, now, () => "task_b")];
+	assert.throws(() => core.updateScheduledTask(tasks, "task_b", { quiet: "false" }, now), /quiet must be true, false or null/);
+	assert.equal("quiet" in tasks[0], false);
+});
+
+test("quiet null removes the override so the wake-policy default applies again", async () => {
+	const tasks = [core.createScheduledTask({ action: "shell", type: "interval", schedule: "5m", command: "check", wakeOn: "failure", quiet: false }, new Date("2026-12-19T12:00:00Z"), () => "task_n")];
+	assert.equal(core.isShellTaskQuiet(tasks[0]), false);
+	core.updateScheduledTask(tasks, "task_n", { quiet: null }, new Date("2026-12-19T12:00:00Z"));
+	assert.equal("quiet" in tasks[0], false);
+	assert.equal(core.isShellTaskQuiet(tasks[0]), true);
+	core.updateScheduledTask(tasks, "task_n", { wakeOn: "always" }, new Date("2026-12-19T12:00:00Z"));
+	assert.equal(core.isShellTaskQuiet(tasks[0]), false, "the default follows later wakeOn changes");
+
+	const created = core.createScheduledTask({ action: "shell", type: "interval", schedule: "5m", command: "check", quiet: null }, new Date("2026-12-19T12:00:00Z"), () => "task_c");
+	assert.equal("quiet" in created, false, "null on create means no override");
+	assert.equal(core.isShellTaskQuiet(created), true);
+	const notify = core.createScheduledTask({ action: "notify", schedule: "5m", message: "hi", quiet: null }, new Date("2026-12-19T12:00:00Z"), () => "task_m");
+	core.updateScheduledTask([notify], "task_m", { quiet: null }, new Date("2026-12-19T12:00:00Z"));
+	assert.equal("quiet" in notify, false);
+
+	const runtime = await harness(ROOT, async () => ({ code: 0, stdout: "", stderr: "", killed: false }));
+	try {
+		await runtime.start();
+		const created = await runtime.call("schedule_task", { action: "shell", type: "interval", schedule: "5m", command: "check", quiet: true });
+		await runtime.call("manage_scheduled_task", { action: "update", id: created.details.task.id, quiet: null });
+		assert.equal("quiet" in (await runtime.tasks())[0], false);
+	} finally {
+		await runtime.close();
+	}
+});
+
 test("manage_scheduled_task update toggles quiet and persists across session reload", async () => {
 	const timers = controlledTimers();
 	const runtime = await harness(ROOT, async () => ({ code: 0, stdout: "ok\n", stderr: "", killed: false }), timers.sandbox);

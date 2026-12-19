@@ -28,7 +28,7 @@ Restart Pi or run `/reload`. Ask for a scheduled task in plain language, or try:
 /schedules
 ```
 
-A compact widget below the editor shows how many tasks are scheduled and the next three. It starts expanded by default; click it (in Pi's default fullscreen mode) or run `/schedule-widget toggle` to collapse it to a single line with the next task. Changes made with `/schedule-widget` or by clicking the widget persist across restarts in `widget.json` beside `tasks.json`. Set `PI_SCHEDULER_WIDGET` to `collapsed`, `expanded`, or `off` to choose the startup mode explicitly.
+A compact widget below the editor shows how many tasks are scheduled and the next three. It starts expanded by default; click it (in Pi's default fullscreen mode) or run `/schedule-widget toggle` to collapse it to a single line with the next task. Changes made with `/schedule-widget` or by clicking the widget persist across restarts in `widget.json` beside `tasks.json` (`widget-preference.json` if the state file is itself named `widget.json`). The scheduler refuses to replace a `widget.json` that looks like task state, for example another Pi's, and reports the failed save instead. Set `PI_SCHEDULER_WIDGET` to `collapsed`, `expanded`, or `off` to choose the startup mode explicitly.
 
 ## Example: run tests, investigate failures
 
@@ -69,7 +69,7 @@ Use `expiresIn: "2h"` to stop starting new runs after two hours. The absolute de
 | Scope | `session` (default): creating session; `cwd`: sessions in the same project directory; `global`: any session |
 | Limits | `maxRuns` caps executions; `timeoutMs` bounds each shell command; `expiresIn` sets a positive lifetime (for example `2h`) |
 | `stopOn` | For shell actions, stop recurrence after `success`, `failure`, or `never` (default) |
-| `quiet` | For shell actions, suppress start notifications and non-waking completion notices; defaults to `true` for recurring (`interval`/`cron`) tasks whose `wakeOn` is not `always` |
+| `quiet` | For shell actions, suppress start notifications and non-waking completion notices; defaults to `true` for recurring (`interval`/`cron`) tasks whose `wakeOn` is not `always`; update with `quiet: null` to return to that default |
 | `backoff` | Interval-only `{ "factor": 2, "maxInterval": "15m" }` grows the delay after each execution, up to the cap |
 
 Backoff applies to every outcome and persists across restarts. Updating the schedule or backoff, or explicitly enabling a task, resets the delay to the base interval. Set `backoff: null` to return to a fixed interval; remove it explicitly when switching to cron or once. Execution limits still count runs normally.
@@ -145,7 +145,7 @@ On restart, overdue one-shot and interval tasks run. Cron catches up the most re
 | `PI_SCHEDULER_CATCHUP_WINDOW_H` | `24` hours |
 | `PI_SCHEDULER_CATCHUP_MAX` | `5` tasks per startup; `0` disables cron catch-up |
 
-Set `PI_SCHEDULER_WIDGET` to `collapsed`, `expanded`, or `off` (case-insensitive) to set the widget's startup mode. When set to a valid value, it overrides `widget.json` on startup while `/schedule-widget` and click toggles still work live during the session; unset or unrecognized values fall back to `widget.json`, then `expanded`.
+Set `PI_SCHEDULER_WIDGET` to `collapsed`, `expanded`, or `off` (case-insensitive) to set the widget's startup mode. When set to a valid value, it overrides `widget.json` when Pi starts and on `/reload`. `/schedule-widget` and click toggles still work live, and a session switch (`/new`, `/resume`, `/fork`) keeps the current mode instead of re-applying the variable; unset or unrecognized values fall back to `widget.json`, then `expanded`.
 
 Interrupted executions are recorded as failed: one-shot tasks are not retried, while recurring tasks are rescheduled. For an interrupted one-shot shell attempt, `wakeOn: "failure"` or `"always"` queues a follow-up for the persisted Pi session that actually ran it (even for `cwd` and `global` tasks). If another session recovers the task first, the follow-up stays pending until its owner returns. It uses `failurePrompt`, then `followUpPrompt`, then the default instruction. If the policy does not wake the agent (`never`, `success`, or `change`), the owner instead gets a message in the session without starting a turn, recorded as `wake=notified` in task history. An interruption is not evidence of success or of a changed result. No message is sent when the execution owner cannot be identified.
 

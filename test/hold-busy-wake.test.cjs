@@ -330,7 +330,9 @@ test("wake arriving while a held wake is queued to drain stays behind it in FIFO
 		await runtime.events.agent_settled({ aborted: false }, runtime.context);
 		await runtime.call("schedule_task", { action: "prompt", schedule: "0.01s", prompt: "arrived second" });
 
-		await until(() => runtime.wakes.length === 1, "first wake delivered");
+		// Under load the second task can fire after the drain and go out directly,
+		// so both may land before this polls; the order is what this test checks.
+		await until(() => runtime.wakes.length >= 1, "first wake delivered");
 		await runtime.settle();
 		assert.match(runtime.wakes[0].text, /held first/);
 

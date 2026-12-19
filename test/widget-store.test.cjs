@@ -122,3 +122,70 @@ test("a read after a failed in-flight write does not throw and reads what is on 
 		await rm(dir, { recursive: true, force: true });
 	}
 });
+
+test("a state file named widget.json does not share its path with the widget preference", async () => {
+	const dir = await makeTempDir();
+	try {
+		const stateFile = join(dir, "widget.json");
+		const store = createWidgetStore({ stateFile });
+		assert.notEqual(store.widgetFile, stateFile);
+		assert.equal(store.widgetFile, join(dir, "widget-preference.json"));
+		await writeFile(stateFile, "{\"tasks\":[]}\n");
+		await store.write({ enabled: true, collapsed: true });
+		assert.equal(await readFile(stateFile, "utf8"), "{\"tasks\":[]}\n");
+
+		// Case-insensitive file systems would map Widget.JSON onto widget.json.
+		const upper = createWidgetStore({ stateFile: join(dir, "Widget.JSON") });
+		assert.equal(upper.widgetFile, join(dir, "widget-preference.json"));
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("flush waits for queued writes and never rejects", async () => {
+	const dir = await makeTempDir();
+	try {
+		const store = createWidgetStore({ stateFile: join(dir, "tasks.json") });
+		const done = store.write({ enabled: true, collapsed: true });
+		await store.flush();
+		assert.deepEqual(JSON.parse(await readFile(store.widgetFile, "utf8")), { version: 1, enabled: true, collapsed: true });
+		await done;
+
+		await rm(store.widgetFile);
+		await mkdir(store.widgetFile);
+		const failed = assert.rejects(store.write({ enabled: false, collapsed: false }));
+		await store.flush();
+		await failed;
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("a widget.json that holds something else, such as another instance's tasks, is never overwritten", async () => {
+	const dir = await makeTempDir();
+	try {
+		// Another Pi uses /dir/widget.json as its task state; this one uses /dir/tasks.json.
+		const otherTasks = "{\n  \"revision\": 3,\n  \"tasks\": [{\"id\": \"task_keep\"}]\n}\n";
+		await writeFile(join(dir, "widget.json"), otherTasks);
+		const store = createWidgetStore({ stateFile: join(dir, "tasks.json") });
+		await assert.rejects(store.write({ enabled: true, collapsed: true }), /not a widget preference/);
+		assert.equal(await readFile(join(dir, "widget.json"), "utf8"), otherTasks);
+		assert.deepEqual((await readdir(dir)).sort(), ["widget.json"], "no temp file left behind");
+		assert.equal(await store.read(), undefined);
+
+		for (const other of ["[]", "{\"pendingWakes\": []}", "{\"revision\": 1}"]) {
+			await writeFile(join(dir, "widget.json"), other);
+			await assert.rejects(store.write({ enabled: true, collapsed: true }), /not a widget preference/);
+			assert.equal(await readFile(join(dir, "widget.json"), "utf8"), other);
+		}
+
+		// Anything else is a damaged or hand-edited preference, so it can be replaced.
+		for (const damaged of ["{oops", "null", "42", "{\"enabled\": true, \"collapsed\": false, \"theme\": \"x\"}"]) {
+			await writeFile(join(dir, "widget.json"), damaged);
+			await store.write({ enabled: true, collapsed: true });
+			assert.deepEqual(await store.read(), { enabled: true, collapsed: true }, damaged);
+		}
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});

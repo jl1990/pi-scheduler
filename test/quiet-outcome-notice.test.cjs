@@ -26,6 +26,10 @@ test("quietShellOutcomeNotice reports only a changed outcome, and a first run on
 		level: "warning", message: "Scheduled command CI watch started failing (timed out/killed): check",
 	});
 
+	assert.deepEqual(core.quietShellOutcomeNotice(task, { ok: false, code: null, killed: false, command: "check" }), {
+		level: "warning", message: "Scheduled command CI watch started failing (no exit code): check",
+	});
+
 	const passing = { ...task, history: [run("success", 0)] };
 	assert.equal(core.quietShellOutcomeNotice(passing, ok), undefined);
 	assert.equal(core.quietShellOutcomeNotice(passing, failed).level, "warning");
