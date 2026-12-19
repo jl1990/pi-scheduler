@@ -28,7 +28,7 @@ Restart Pi or run `/reload`. Ask for a scheduled task in plain language, or try:
 /schedules
 ```
 
-A compact widget below the editor shows how many tasks are scheduled and the next three. It starts expanded by default; click it (in Pi's default fullscreen mode) or run `/schedule-widget toggle` to collapse it to a single line with the next task. Changes made with `/schedule-widget` or by clicking the widget persist across restarts in `widget.json` beside `tasks.json` (`widget-preference.json` if the state file is itself named `widget.json`). The scheduler refuses to replace a `widget.json` that looks like task state, for example another Pi's, and reports the failed save instead. Set `PI_SCHEDULER_WIDGET` to `collapsed`, `expanded`, or `off` to choose the startup mode explicitly.
+A compact widget below the editor shows how many tasks are scheduled and the next three. It starts expanded by default; click it (in Pi's default fullscreen mode) or run `/schedule-widget toggle` to collapse it to a single line with the next task. Changes made with `/schedule-widget` or by clicking the widget persist across restarts in `widget.json` beside `tasks.json` (`widget-preference.json` if the state file is itself named `widget.json`). The scheduler refuses to replace a `widget.json` that looks like task state, for example another Pi's, and reports the failed save instead. It checks and writes under the same file lock the task state uses, so another Pi cannot write its tasks there in between. Set `PI_SCHEDULER_WIDGET` to `collapsed`, `expanded`, or `off` to choose the startup mode explicitly.
 
 ## Example: run tests, investigate failures
 

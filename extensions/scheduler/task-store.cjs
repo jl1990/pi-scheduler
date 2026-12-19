@@ -34,10 +34,38 @@ function validWake(wake) {
 		&& (wake.createdAt === undefined || (typeof wake.createdAt === "string" && Number.isFinite(Date.parse(wake.createdAt))));
 }
 
+// Runs fn while holding the cross-process lock on file; the widget store takes
+// it too, since another Pi may keep its task state in widget.json. fn receives
+// assertLock, which throws once the lease is lost.
+async function withFileLock(file, fn) {
+	await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+	let compromised;
+	const release = await lockfile.lock(file, {
+		fs: createLockFs(lockfileFs),
+		realpath: false,
+		// This callback runs on the library's heartbeat, outside our promise chain.
+		// Record ownership loss instead of throwing out of the timer into Pi.
+		onCompromised: (error) => { compromised = error; },
+		stale: 10_000,
+		update: 2_000,
+		retries: { retries: 100, minTimeout: 10, maxTimeout: 100, randomize: true },
+	});
+	const assertLock = () => {
+		if (compromised) throw compromised;
+	};
+	try {
+		assertLock();
+		return await fn(assertLock);
+	} finally {
+		// proper-lockfile already invalidates compromised leases. Releasing one
+		// would raise ERELEASED and hide the original compromise error.
+		if (!compromised) await release();
+	}
+}
+
 function createTaskStore(options) {
 	const stateFile = options.stateFile;
 	const sanitize = options.sanitize ?? ((tasks) => tasks);
-	const lockFs = createLockFs(lockfileFs);
 
 	async function readUnlocked() {
 		try {
@@ -77,34 +105,12 @@ function createTaskStore(options) {
 		}
 	}
 
-	async function acquireLock(onCompromised) {
-		await mkdir(dirname(stateFile), { recursive: true, mode: 0o700 });
-		return lockfile.lock(stateFile, {
-			fs: lockFs,
-			realpath: false,
-			onCompromised,
-			stale: 10_000,
-			update: 2_000,
-			retries: { retries: 100, minTimeout: 10, maxTimeout: 100, randomize: true },
-		});
-	}
-
 	async function read() {
 		return readUnlocked();
 	}
 
-	async function transact(mutator) {
-		let compromised;
-		const release = await acquireLock((error) => {
-			// This callback runs on the library's heartbeat, outside our promise chain.
-			// Record ownership loss instead of throwing out of the timer into Pi.
-			compromised = error;
-		});
-		const assertLock = () => {
-			if (compromised) throw compromised;
-		};
-		try {
-			assertLock();
+	function transact(mutator) {
+		return withFileLock(stateFile, async (assertLock) => {
 			const snapshot = await readUnlocked();
 			assertLock();
 			const result = await mutator(snapshot.tasks, snapshot.pendingWakes);
@@ -112,14 +118,10 @@ function createTaskStore(options) {
 			const revision = snapshot.revision + 1;
 			await writeUnlocked(snapshot.tasks, snapshot.pendingWakes, revision, assertLock);
 			return { ...snapshot, revision, result };
-		} finally {
-			// proper-lockfile already invalidates compromised leases. Releasing one
-			// would raise ERELEASED and hide the original compromise error.
-			if (!compromised) await release();
-		}
+		});
 	}
 
 	return { read, transact };
 }
 
-module.exports = { createTaskStore };
+module.exports = { createTaskStore, withFileLock };
