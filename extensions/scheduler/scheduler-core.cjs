@@ -1090,6 +1090,23 @@ function isShellTaskQuiet(task) {
 	return normalizeWakeOn(task.wakeOn, hasShellFollowUpPrompt(task)) !== "always";
 }
 
+// For a quiet run that does not wake the agent: a UI-only notice when the
+// outcome differs from the last run that finished, so a watch that breaks or
+// recovers stays visible without adding anything to the session.
+function quietShellOutcomeNotice(task, result) {
+	const failed = result?.ok === false;
+	const previous = (task.history ?? []).findLast((run) => run.outcome?.status === "success" || run.outcome?.status === "error");
+	const previousFailed = previous ? previous.outcome.status === "error" : false;
+	if (failed === previousFailed) return undefined;
+	const label = task.name || task.title || task.id;
+	if (!failed) return { level: "info", message: `Scheduled command ${label} is passing again: ${task.command}` };
+	const how = result.killed === true ? "timed out/killed" : `exit code ${result.code}`;
+	return {
+		level: task.wakeOn === "success" ? "info" : "warning",
+		message: `Scheduled command ${label} started failing (${how}): ${task.command}`,
+	};
+}
+
 function shouldWakeForShellResult(task, result) {
 	if (!hasShellFollowUpPrompt(task) && !task.wakeOn) return false;
 	const wakeOn = normalizeWakeOn(task.wakeOn, hasShellFollowUpPrompt(task));
@@ -1243,6 +1260,7 @@ module.exports = {
 	shouldWakeForInterruptedShell,
 	selectShellFollowUpPrompt,
 	isShellTaskQuiet,
+	quietShellOutcomeNotice,
 	formatAbsoluteTime,
 	formatRelativeTime,
 	formatTaskLine,
