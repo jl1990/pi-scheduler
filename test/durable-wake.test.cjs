@@ -200,3 +200,32 @@ test("refresh expires an old orphaned wake instead of delivering it", async () =
 		assert.equal(turns(runtime).length, 0);
 	} finally { await runtime.close(); }
 });
+
+for (const [label, change] of [
+	["whose PID now belongs to another program", (wake) => { wake.pid = process.ppid; }],
+	["of another session", (wake) => { wake.pid = DEAD_PID; wake.sessionFile = OTHER; }],
+]) {
+	test(`refresh expires an old wake ${label} without a session restart`, async () => {
+		const state = await finishWhileBusy({ action: "prompt", prompt: "too late" });
+		state.pendingWakes[0].pid = process.ppid;
+		let refresh;
+		const runtime = await harness(ROOT, undefined, {
+			setInterval(fn) { refresh = fn; return {}; },
+			clearInterval() {},
+		});
+		runtime.context.sessionManager.getSessionFile = () => OWNER;
+		try {
+			await fs.writeFile(runtime.stateFile, JSON.stringify(state));
+			await runtime.start();
+			const snapshot = await readState(runtime);
+			assert.equal(snapshot.pendingWakes.length, 1);
+			change(snapshot.pendingWakes[0]);
+			snapshot.pendingWakes[0].createdAt = new Date(Date.now() - 8 * 86400000).toISOString();
+			await fs.writeFile(runtime.stateFile, JSON.stringify(snapshot));
+			await refresh();
+			assert.deepEqual((await readState(runtime)).pendingWakes, []);
+			assert.equal((await runtime.tasks())[0].history[0].wakeDisposition, "expired");
+			assert.equal(turns(runtime).length, 0);
+		} finally { await runtime.close(); }
+	});
+}
