@@ -3,6 +3,7 @@
 const { mkdir, readFile, rename, rm, writeFile } = require("node:fs/promises");
 const { basename, dirname, join } = require("node:path");
 const { randomUUID } = require("node:crypto");
+const { withFileLock } = require("./task-store.cjs");
 
 function ignoreError() {}
 
@@ -75,9 +76,14 @@ function createWidgetStore(options) {
 		}, null, 2) + "\n";
 		const tmp = `${widgetFile}.${process.pid}.${randomUUID()}.tmp`;
 		try {
-			await assertReplaceable(widgetFile);
-			await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
-			await rename(tmp, widgetFile);
+			// Hold the task store's lock on widget.json, so another Pi keeping its
+			// tasks there cannot write between this check and the rename.
+			await withFileLock(widgetFile, async (assertLock) => {
+				await assertReplaceable(widgetFile);
+				await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
+				assertLock();
+				await rename(tmp, widgetFile);
+			});
 		} catch (error) {
 			await rm(tmp, { force: true }).catch(ignoreError);
 			throw error;

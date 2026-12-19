@@ -189,3 +189,34 @@ test("a widget.json that holds something else, such as another instance's tasks,
 		await rm(dir, { recursive: true, force: true });
 	}
 });
+
+test("a widget save waits for the lock of another Pi that keeps its tasks in widget.json", async () => {
+	const dir = await makeTempDir();
+	try {
+		const { createTaskStore } = require("../extensions/scheduler/task-store.cjs");
+		const otherPi = createTaskStore({ stateFile: join(dir, "widget.json") });
+		const store = createWidgetStore({ stateFile: join(dir, "tasks.json") });
+		let release;
+		const held = new Promise((resolve) => { release = resolve; });
+		let locked;
+		const isLocked = new Promise((resolve) => { locked = resolve; });
+		// The other Pi holds its lock while widget.json does not exist yet.
+		const transaction = otherPi.transact(async (tasks) => {
+			locked();
+			await held;
+			tasks.push({ id: "task_keep" });
+		});
+		await isLocked;
+		let settled = false;
+		const save = store.write({ enabled: true, collapsed: true }).finally(() => { settled = true; });
+		save.catch(() => {});
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		assert.equal(settled, false, "the save waits while the other Pi holds the lock");
+		release();
+		await transaction;
+		await assert.rejects(save, /not a widget preference/);
+		assert.deepEqual((await otherPi.read()).tasks, [{ id: "task_keep" }]);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
