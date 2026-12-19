@@ -403,7 +403,9 @@ function createScheduledTask(input, nowValue = new Date(), idFn = generateId) {
 	const enabled = input.enabled === undefined ? true : Boolean(input.enabled);
 	const hasShellPrompt = Boolean(input.followUpPrompt || input.successPrompt || input.failurePrompt);
 	if (input.stopOn !== undefined && action !== "shell") throw new Error("stopOn is only supported for shell scheduled tasks");
-	if (input.quiet !== undefined && action !== "shell") throw new Error("quiet is only supported for shell scheduled tasks");
+	validateQuiet(input.quiet);
+	// null means "no override", which every action already has.
+	if (input.quiet != null && action !== "shell") throw new Error("quiet is only supported for shell scheduled tasks");
 
 	const task = {
 		id: idFn(now),
@@ -453,7 +455,7 @@ function createScheduledTask(input, nowValue = new Date(), idFn = generateId) {
 		if (failurePrompt) task.failurePrompt = failurePrompt;
 		task.wakeOn = normalizeWakeOn(input.wakeOn, hasShellPrompt);
 		task.stopOn = normalizeStopOn(input.stopOn);
-		if (input.quiet !== undefined) task.quiet = Boolean(input.quiet);
+		if (input.quiet != null) task.quiet = input.quiet;
 	} else if (action === "message") {
 		if (!message) throw new Error("message is required for message scheduled tasks");
 		task.message = message;
@@ -793,7 +795,8 @@ function updateScheduledTask(tasks, idOrPrefix, updates = {}, nowValue = new Dat
 
 	const nextAction = updates.action !== undefined ? normalizeAction(updates.action) : task.action;
 	if (updates.stopOn !== undefined && nextAction !== "shell") throw new Error("stopOn is only supported for shell scheduled tasks");
-	if (updates.quiet !== undefined && nextAction !== "shell") throw new Error("quiet is only supported for shell scheduled tasks");
+	validateQuiet(updates.quiet);
+	if (updates.quiet != null && nextAction !== "shell") throw new Error("quiet is only supported for shell scheduled tasks");
 	if (nextAction !== task.action) task.executionRevision = randomUUID();
 	if (updates.action !== undefined) task.action = nextAction;
 	if (updates.type !== undefined) task.type = normalizeType(updates.type);
@@ -851,7 +854,7 @@ function updateScheduledTask(tasks, idOrPrefix, updates = {}, nowValue = new Dat
 		delete task.stopReason;
 	}
 	if (updates.quiet === null) delete task.quiet;
-	else if (updates.quiet !== undefined) task.quiet = Boolean(updates.quiet);
+	else if (updates.quiet !== undefined) task.quiet = updates.quiet;
 	if (updates.action !== undefined && task.action !== "shell") {
 		delete task.stopOn;
 		delete task.quiet;
@@ -1084,6 +1087,10 @@ function hasShellFollowUpPrompt(task) {
 	return Boolean(task.followUpPrompt || task.successPrompt || task.failurePrompt);
 }
 
+function validateQuiet(value) {
+	if (value != null && typeof value !== "boolean") throw new Error(`quiet must be true, false or null; got ${JSON.stringify(value)}`);
+}
+
 function isShellTaskQuiet(task) {
 	if (typeof task.quiet === "boolean") return task.quiet;
 	// A one-shot reports once, so its notice cannot pile up; keep it unless asked.
@@ -1101,7 +1108,8 @@ function quietShellOutcomeNotice(task, result) {
 	if (failed === previousFailed) return undefined;
 	const label = task.name || task.title || task.id;
 	if (!failed) return { level: "info", message: `Scheduled command ${label} is passing again: ${task.command}` };
-	const how = result.killed === true ? "timed out/killed" : `exit code ${result.code}`;
+	const how = result.killed === true ? "timed out/killed"
+		: Number.isSafeInteger(result.code) ? `exit code ${result.code}` : "no exit code";
 	return {
 		level: task.wakeOn === "success" ? "info" : "warning",
 		message: `Scheduled command ${label} started failing (${how}): ${task.command}`,

@@ -230,6 +230,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	let stateRevision = -1;
 	let widgetEnabled = true;
 	let widgetCollapsed = false;
+	let widgetEnvApplied = false;
 	let renderedWidget: string | undefined;
 	let widgetTick: ReturnType<typeof setInterval> | undefined;
 	let rescheduleAfterRefresh = false;
@@ -1178,9 +1179,13 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		drainRequestedWhileDraining = false;
 		deferredInterruptedWake = false;
 		lastHeldWakeDispatchedAt = undefined;
-		const widgetPreference = core.parseWidgetPreference(process.env)
+		// The environment sets the mode when the extension starts; a later session
+		// switch keeps what the user chose since.
+		const startupPreference = widgetEnvApplied ? undefined : core.parseWidgetPreference(process.env);
+		widgetEnvApplied = true;
+		const widgetPreference = startupPreference
 			?? await widgetStore.read()
-			?? { enabled: true, collapsed: false };
+			?? { enabled: widgetEnabled, collapsed: widgetCollapsed };
 		const { interrupted, pending } = await transactTasks((current, wakes) => {
 			// Only this instance can have left an unacknowledged wake on a session switch.
 			const leaked = wakes.filter(wake => wake.pid === process.pid && wake.instanceId === instanceId);
@@ -1224,8 +1229,6 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		if (ctx.hasUI) {
 			ctx.ui.setWidget("scheduler", undefined);
 		}
-		// A reload starts a new store with its own queue; let it read the last click.
-		await widgetStore.flush();
 		activeCtx = undefined;
 		if (droppedHeldWakes.length > 0) {
 			try {
@@ -1236,6 +1239,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				console.error(`Failed to mark held scheduled wakes suppressed on shutdown: ${error?.message ?? String(error)}`);
 			}
 		}
+		// Last, so the teardown above stays synchronous: a reload starts a new
+		// store with its own queue, and it must read the last click.
+		await widgetStore.flush();
 		if (generation === sessionGeneration) coordination.liveWakeOwners.delete(instanceId);
 	});
 

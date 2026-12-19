@@ -4,7 +4,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { mkdir, readFile, rm, writeFile } = require("node:fs/promises");
 const { dirname, join, resolve } = require("node:path");
-const { harness } = require("./helpers/runtime-harness.cjs");
+const { harness, until } = require("./helpers/runtime-harness.cjs");
 
 const ROOT = resolve(__dirname, "..");
 const WIDTH = 200;
@@ -355,5 +355,41 @@ test("shutdown waits for a click's background save so a reloaded extension reads
 		assert.deepEqual(JSON.parse(await readFile(widgetFile, "utf8")), { version: 1, enabled: true, collapsed: true });
 	} finally {
 		await h.close();
+	}
+});
+
+test("a session that starts while shutdown waits for the widget save keeps its context", async () => {
+	const { h, ui } = await widgetRuntime();
+	try {
+		await schedule(h, "Nightly", "1h");
+		ui.click();
+		const shutdown = h.events.session_shutdown({}, h.context);
+		const start = h.events.session_start({}, h.context);
+		await Promise.all([shutdown, start]);
+
+		await h.call("schedule_task", { action: "notify", type: "once", schedule: "0.02s", message: "still here", scope: "session" });
+		await until(() => ui.notes.some(([message]) => message.includes("still here")), "notify delivered to the new session");
+	} finally {
+		await h.close();
+	}
+});
+
+test("PI_SCHEDULER_WIDGET applies when the extension starts, not again on a session switch", async () => {
+	const first = await widgetRuntime();
+	const sessionFile = first.h.context.sessionManager.getSessionFile();
+	try {
+		await schedule(first.h, "Nightly", "1h");
+		const second = await widgetRuntime({ stateFile: first.h.stateFile, sessionFile, env: { PI_SCHEDULER_WIDGET: "collapsed" } });
+		try {
+			assert.equal(second.ui.lines().length, 1, "collapsed at startup");
+			await second.h.commands["schedule-widget"].handler("expand", second.h.context);
+			await second.h.events.session_shutdown({}, second.h.context);
+			await second.h.events.session_start({}, second.h.context);
+			assert.equal(second.ui.lines().length, 2, "the live choice survives the switch");
+		} finally {
+			await second.h.close();
+		}
+	} finally {
+		await first.h.close();
 	}
 });

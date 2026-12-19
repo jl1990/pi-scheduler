@@ -1,7 +1,7 @@
 "use strict";
 
 const { mkdir, readFile, rename, rm, writeFile } = require("node:fs/promises");
-const { dirname, join } = require("node:path");
+const { basename, dirname, join } = require("node:path");
 const { randomUUID } = require("node:crypto");
 
 function ignoreError() {}
@@ -14,8 +14,10 @@ function parseStoredPreference(value) {
 
 function createWidgetStore(options) {
 	// A state file that is itself named widget.json must not be overwritten.
-	const preferred = join(dirname(options.stateFile), "widget.json");
-	const widgetFile = preferred === join(options.stateFile) ? join(dirname(options.stateFile), "widget-preference.json") : preferred;
+	// Compared case-insensitively for file systems that ignore case.
+	const dir = dirname(options.stateFile);
+	const clashes = basename(options.stateFile).toLowerCase() === "widget.json";
+	const widgetFile = join(dir, clashes ? "widget-preference.json" : "widget.json");
 	let pendingWrite = Promise.resolve();
 
 	// Settles once queued writes finish. A failed write is already reported by

@@ -133,6 +133,10 @@ test("a state file named widget.json does not share its path with the widget pre
 		await writeFile(stateFile, "{\"tasks\":[]}\n");
 		await store.write({ enabled: true, collapsed: true });
 		assert.equal(await readFile(stateFile, "utf8"), "{\"tasks\":[]}\n");
+
+		// Case-insensitive file systems would map Widget.JSON onto widget.json.
+		const upper = createWidgetStore({ stateFile: join(dir, "Widget.JSON") });
+		assert.equal(upper.widgetFile, join(dir, "widget-preference.json"));
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
