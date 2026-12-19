@@ -230,7 +230,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	let stateRevision = -1;
 	let widgetEnabled = true;
 	let widgetCollapsed = false;
-	let widgetEnvApplied = false;
+	let widgetPreferenceLoaded = false;
 	let renderedWidget: string | undefined;
 	let widgetTick: ReturnType<typeof setInterval> | undefined;
 	let rescheduleAfterRefresh = false;
@@ -1179,13 +1179,12 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		drainRequestedWhileDraining = false;
 		deferredInterruptedWake = false;
 		lastHeldWakeDispatchedAt = undefined;
-		// The environment sets the mode when the extension starts; a later session
-		// switch keeps what the user chose since.
-		const startupPreference = widgetEnvApplied ? undefined : core.parseWidgetPreference(process.env);
-		widgetEnvApplied = true;
-		const widgetPreference = startupPreference
-			?? await widgetStore.read()
-			?? { enabled: widgetEnabled, collapsed: widgetCollapsed };
+		// The mode is resolved when the extension starts; a later session switch
+		// keeps the live mode, including any change the user made since.
+		const widgetPreference = widgetPreferenceLoaded
+			? { enabled: widgetEnabled, collapsed: widgetCollapsed }
+			: core.parseWidgetPreference(process.env) ?? await widgetStore.read() ?? { enabled: true, collapsed: false };
+		widgetPreferenceLoaded = true;
 		const { interrupted, pending } = await transactTasks((current, wakes) => {
 			// Only this instance can have left an unacknowledged wake on a session switch.
 			const leaked = wakes.filter(wake => wake.pid === process.pid && wake.instanceId === instanceId);

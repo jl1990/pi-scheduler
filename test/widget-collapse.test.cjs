@@ -393,3 +393,23 @@ test("PI_SCHEDULER_WIDGET applies when the extension starts, not again on a sess
 		await first.h.close();
 	}
 });
+
+test("a session switch keeps the PI_SCHEDULER_WIDGET mode over an older widget.json", async () => {
+	const first = await widgetRuntime();
+	const sessionFile = first.h.context.sessionManager.getSessionFile();
+	try {
+		await schedule(first.h, "Nightly", "1h");
+		await first.h.commands["schedule-widget"].handler("expand", first.h.context);
+		const second = await widgetRuntime({ stateFile: first.h.stateFile, sessionFile, env: { PI_SCHEDULER_WIDGET: "collapsed" } });
+		try {
+			assert.equal(second.ui.lines().length, 1, "collapsed at startup despite widget.json");
+			await second.h.events.session_shutdown({}, second.h.context);
+			await second.h.events.session_start({}, second.h.context);
+			assert.equal(second.ui.lines().length, 1, "still collapsed after the switch");
+		} finally {
+			await second.h.close();
+		}
+	} finally {
+		await first.h.close();
+	}
+});
