@@ -229,3 +229,27 @@ for (const [label, change] of [
 		} finally { await runtime.close(); }
 	});
 }
+
+test("refresh keeps an old wake that a live scheduler in this process holds", async () => {
+	const timers = controlledTimers();
+	const first = await harness(ROOT, undefined, timers.sandbox);
+	first.context.isIdle = () => false;
+	first.context.sessionManager.getSessionFile = () => OWNER;
+	let refresh;
+	const second = await harness(ROOT, undefined, { setInterval(fn) { refresh = fn; return {}; }, clearInterval() {} });
+	second.context.sessionManager.getSessionFile = () => OWNER;
+	try {
+		await first.start();
+		await first.call("schedule_task", { action: "prompt", schedule: "0.02s", prompt: "busy" });
+		await timers.runNext(first);
+		const state = await readState(first);
+		state.pendingWakes[0].createdAt = new Date(Date.now() - 8 * 86400000).toISOString();
+		await fs.writeFile(second.stateFile, JSON.stringify(state));
+		await second.start();
+		await refresh();
+		assert.deepEqual((await readState(second)).pendingWakes, state.pendingWakes);
+	} finally {
+		await second.close();
+		await first.close();
+	}
+});
