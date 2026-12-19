@@ -173,10 +173,18 @@ test("a widget.json that holds something else, such as another instance's tasks,
 		assert.deepEqual((await readdir(dir)).sort(), ["widget.json"], "no temp file left behind");
 		assert.equal(await store.read(), undefined);
 
-		// A file that is not JSON at all is a damaged preference, so it can be replaced.
-		await writeFile(join(dir, "widget.json"), "{oops");
-		await store.write({ enabled: true, collapsed: true });
-		assert.deepEqual(await store.read(), { enabled: true, collapsed: true });
+		for (const other of ["[]", "{\"pendingWakes\": []}", "{\"revision\": 1}"]) {
+			await writeFile(join(dir, "widget.json"), other);
+			await assert.rejects(store.write({ enabled: true, collapsed: true }), /not a widget preference/);
+			assert.equal(await readFile(join(dir, "widget.json"), "utf8"), other);
+		}
+
+		// Anything else is a damaged or hand-edited preference, so it can be replaced.
+		for (const damaged of ["{oops", "null", "42", "{\"enabled\": true, \"collapsed\": false, \"theme\": \"x\"}"]) {
+			await writeFile(join(dir, "widget.json"), damaged);
+			await store.write({ enabled: true, collapsed: true });
+			assert.deepEqual(await store.read(), { enabled: true, collapsed: true }, damaged);
+		}
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}

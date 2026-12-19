@@ -230,7 +230,6 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	let stateRevision = -1;
 	let widgetEnabled = true;
 	let widgetCollapsed = false;
-	let widgetPreferenceLoaded = false;
 	let renderedWidget: string | undefined;
 	let widgetTick: ReturnType<typeof setInterval> | undefined;
 	let rescheduleAfterRefresh = false;
@@ -340,6 +339,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 
 	function persistWidgetPreference(ctx: ExtensionContext, generation: number): Promise<void> {
 		const preference = { enabled: widgetEnabled, collapsed: widgetCollapsed };
+		widgetStore.remember(preference);
 		return runInBackground(
 			() => widgetStore.write(preference),
 			ctx,
@@ -1170,7 +1170,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		});
 	}
 
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", async (event, ctx) => {
 		coordination.liveWakeOwners.add(instanceId);
 		activeCtx = ctx;
 		const generation = ++sessionGeneration;
@@ -1179,12 +1179,17 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		drainRequestedWhileDraining = false;
 		deferredInterruptedWake = false;
 		lastHeldWakeDispatchedAt = undefined;
-		// The mode is resolved when the extension starts; a later session switch
-		// keeps the live mode, including any change the user made since.
-		const widgetPreference = widgetPreferenceLoaded
-			? { enabled: widgetEnabled, collapsed: widgetCollapsed }
-			: core.parseWidgetPreference(process.env) ?? await widgetStore.read() ?? { enabled: true, collapsed: false };
-		widgetPreferenceLoaded = true;
+		// Pi launch and /reload resolve the mode from the environment, then
+		// widget.json; a session switch in the same process keeps the live mode.
+		const switching = event?.reason === "new" || event?.reason === "resume" || event?.reason === "fork";
+		const widgetPreference = (switching ? widgetStore.live() : undefined)
+			?? core.parseWidgetPreference(process.env)
+			?? await widgetStore.read()
+			?? { enabled: true, collapsed: false };
+		// Apply it before anything else can fail or supersede this start.
+		widgetEnabled = widgetPreference.enabled;
+		widgetCollapsed = widgetPreference.collapsed;
+		widgetStore.remember(widgetPreference);
 		const { interrupted, pending } = await transactTasks((current, wakes) => {
 			// Only this instance can have left an unacknowledged wake on a session switch.
 			const leaked = wakes.filter(wake => wake.pid === process.pid && wake.instanceId === instanceId);
@@ -1205,8 +1210,6 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			);
 		}
 
-		widgetEnabled = widgetPreference.enabled;
-		widgetCollapsed = widgetPreference.collapsed;
 		rescheduleAll(generation);
 		startWidgetTick(ctx, generation);
 		startStateRefresh(generation);

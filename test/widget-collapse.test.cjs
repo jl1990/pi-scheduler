@@ -10,7 +10,7 @@ const ROOT = resolve(__dirname, "..");
 const WIDTH = 200;
 
 // A Pi UI that records widgets and renders component widgets the way Pi does.
-async function widgetRuntime({ stateFile, sessionFile, env = {}, mode = "tui" } = {}) {
+async function widgetRuntime({ stateFile, sessionFile, env = {}, mode = "tui", reason, start = true } = {}) {
 	const { PI_SCHEDULER_WIDGET: _ignoredWidgetEnv, ...baseEnv } = process.env;
 	const sandboxOverrides = stateFile
 		? { process: { ...process, env: { ...baseEnv, PI_SCHEDULER_STATE_FILE: stateFile, ...env } } }
@@ -33,7 +33,7 @@ async function widgetRuntime({ stateFile, sessionFile, env = {}, mode = "tui" } 
 	ui.current = () => ui.widgets.at(-1)?.component;
 	ui.lines = (width = WIDTH) => ui.current()?.render(width);
 	ui.click = (button = "left", type = "click") => ui.current().handleMouse({ type, button, x: 0, y: 0 });
-	await h.start();
+	if (start) await h.events.session_start(reason ? { reason } : {}, h.context);
 	return { h, ui };
 }
 
@@ -374,42 +374,77 @@ test("a session that starts while shutdown waits for the widget save keeps its c
 	}
 });
 
-test("PI_SCHEDULER_WIDGET applies when the extension starts, not again on a session switch", async () => {
-	const first = await widgetRuntime();
-	const sessionFile = first.h.context.sessionManager.getSessionFile();
-	try {
-		await schedule(first.h, "Nightly", "1h");
-		const second = await widgetRuntime({ stateFile: first.h.stateFile, sessionFile, env: { PI_SCHEDULER_WIDGET: "collapsed" } });
+// Pi builds a new extension instance on /new, /resume, /fork and /reload, so
+// these tests start a second instance over the same state, as Pi does.
+async function switchTo(previous, reason, env = {}) {
+	const sessionFile = previous.h.context.sessionManager.getSessionFile();
+	await previous.h.events.session_shutdown({ reason }, previous.h.context);
+	return widgetRuntime({ stateFile: previous.h.stateFile, sessionFile, env, reason });
+}
+
+for (const reason of ["new", "resume", "fork"]) {
+	test(`a /${reason} session switch keeps the live widget mode instead of re-applying PI_SCHEDULER_WIDGET`, async () => {
+		const seed = await widgetRuntime();
+		await schedule(seed.h, "Nightly", "1h");
+		await seed.h.commands["schedule-widget"].handler("expand", seed.h.context);
+		const env = { PI_SCHEDULER_WIDGET: "off" };
+		const started = await widgetRuntime({ stateFile: seed.h.stateFile, sessionFile: seed.h.context.sessionManager.getSessionFile(), env, reason: "startup" });
+		let next;
 		try {
-			assert.equal(second.ui.lines().length, 1, "collapsed at startup");
-			await second.h.commands["schedule-widget"].handler("expand", second.h.context);
-			await second.h.events.session_shutdown({}, second.h.context);
-			await second.h.events.session_start({}, second.h.context);
-			assert.equal(second.ui.lines().length, 2, "the live choice survives the switch");
+			assert.equal(started.ui.current(), undefined, "hidden at startup despite widget.json");
+			// Without a toggle, the switch keeps the environment's mode, not the older file.
+			next = await switchTo(started, reason, env);
+			assert.equal(next.ui.current(), undefined, "still hidden after the switch");
+			await next.h.commands["schedule-widget"].handler("on", next.h.context);
+			const after = await switchTo(next, reason, env);
+			try {
+				assert.ok(after.ui.lines().length >= 1, "the live choice survives the next switch");
+			} finally {
+				await after.h.close();
+			}
 		} finally {
-			await second.h.close();
+			await next?.h.close();
+			await started.h.close();
+			await seed.h.close();
+		}
+	});
+}
+
+test("/reload re-applies PI_SCHEDULER_WIDGET like a fresh start", async () => {
+	const env = { PI_SCHEDULER_WIDGET: "collapsed" };
+	const seed = await widgetRuntime();
+	await schedule(seed.h, "Nightly", "1h");
+	const started = await widgetRuntime({ stateFile: seed.h.stateFile, sessionFile: seed.h.context.sessionManager.getSessionFile(), env, reason: "startup" });
+	try {
+		await started.h.commands["schedule-widget"].handler("expand", started.h.context);
+		const reloaded = await switchTo(started, "reload", env);
+		try {
+			assert.equal(reloaded.ui.lines().length, 1, "collapsed again after /reload");
+		} finally {
+			await reloaded.h.close();
 		}
 	} finally {
-		await first.h.close();
+		await started.h.close();
+		await seed.h.close();
 	}
 });
 
-test("a session switch keeps the PI_SCHEDULER_WIDGET mode over an older widget.json", async () => {
-	const first = await widgetRuntime();
-	const sessionFile = first.h.context.sessionManager.getSessionFile();
+test("the widget mode applies even when the rest of the first session_start fails", async () => {
+	const seed = await widgetRuntime();
+	await schedule(seed.h, "Nightly", "1h");
+	await seed.h.commands["schedule-widget"].handler("collapse", seed.h.context);
+	const tasks = await readFile(seed.h.stateFile, "utf8");
+	await rm(seed.h.stateFile);
+	await mkdir(seed.h.stateFile);
+	const { h, ui } = await widgetRuntime({ stateFile: seed.h.stateFile, sessionFile: seed.h.context.sessionManager.getSessionFile(), start: false });
 	try {
-		await schedule(first.h, "Nightly", "1h");
-		await first.h.commands["schedule-widget"].handler("expand", first.h.context);
-		const second = await widgetRuntime({ stateFile: first.h.stateFile, sessionFile, env: { PI_SCHEDULER_WIDGET: "collapsed" } });
-		try {
-			assert.equal(second.ui.lines().length, 1, "collapsed at startup despite widget.json");
-			await second.h.events.session_shutdown({}, second.h.context);
-			await second.h.events.session_start({}, second.h.context);
-			assert.equal(second.ui.lines().length, 1, "still collapsed after the switch");
-		} finally {
-			await second.h.close();
-		}
+		await assert.rejects(h.events.session_start({}, h.context));
+		await rm(h.stateFile, { recursive: true });
+		await writeFile(h.stateFile, tasks);
+		await h.events.session_start({}, h.context);
+		assert.equal(ui.lines().length, 1, "collapsed from widget.json on the retried start");
 	} finally {
-		await first.h.close();
+		await h.close();
+		await seed.h.close();
 	}
 });

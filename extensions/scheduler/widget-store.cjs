@@ -12,10 +12,15 @@ function parseStoredPreference(value) {
 	return { enabled: value.enabled, collapsed: value.collapsed };
 }
 
-const PREFERENCE_KEYS = new Set(["version", "enabled", "collapsed"]);
+// Pi builds a new extension instance on every session switch in the same
+// process, so the live mode lives on the global object, per preference file.
+const liveModes = globalThis[Symbol.for("pi-scheduler.widgetModes")] ??= new Map();
 
-// Another Pi may use a file named widget.json as its task state. Only replace
-// what is missing, unreadable as JSON, or shaped like a widget preference.
+// Keys of the task state file (task-store.cjs).
+const TASK_STATE_KEYS = ["tasks", "pendingWakes", "revision"];
+
+// Another Pi may use a file named widget.json as its task state. Refuse to
+// replace anything shaped like one; a damaged or hand-edited preference is fair game.
 async function assertReplaceable(file) {
 	let raw;
 	try {
@@ -30,9 +35,9 @@ async function assertReplaceable(file) {
 	} catch {
 		return;
 	}
-	const isPreference = value && typeof value === "object" && !Array.isArray(value)
-		&& Object.keys(value).every((key) => PREFERENCE_KEYS.has(key));
-	if (!isPreference) throw new Error(`Refusing to overwrite ${file}: it is not a widget preference`);
+	const looksLikeTaskState = Array.isArray(value)
+		|| (value !== null && typeof value === "object" && TASK_STATE_KEYS.some((key) => key in value));
+	if (looksLikeTaskState) throw new Error(`Refusing to overwrite ${file}: it is not a widget preference`);
 }
 
 function createWidgetStore(options) {
@@ -88,7 +93,16 @@ function createWidgetStore(options) {
 		return next;
 	}
 
-	return { widgetFile, read, write, flush };
+	function remember(preference) {
+		liveModes.set(widgetFile, { enabled: preference.enabled, collapsed: preference.collapsed });
+	}
+
+	function live() {
+		const mode = liveModes.get(widgetFile);
+		return mode && { ...mode };
+	}
+
+	return { widgetFile, read, write, flush, remember, live };
 }
 
 module.exports = { createWidgetStore };
