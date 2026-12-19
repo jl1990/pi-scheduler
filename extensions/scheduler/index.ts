@@ -964,6 +964,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			result.attemptId = attemptId;
 			let publishShellResult = false;
 			let quietShellResult = false;
+			let outcomeNotice: { level: "info" | "warning"; message: string } | undefined;
 			let wakeRequested = false;
 			let wake: PendingWake | undefined;
 			await transactTasks((current, wakes) => {
@@ -982,6 +983,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 					&& !shellAttemptStopped(persisted, attemptId) && persisted.status === "running") {
 					publishShellResult = isSessionActive(ctx, generation);
 					quietShellResult = core.isShellTaskQuiet(persisted);
+					// Read before markScheduledTaskCompleted appends this run to the history.
+					if (quietShellResult) outcomeNotice = core.quietShellOutcomeNotice(persisted, result);
 					result.wakeReason = persisted.wakeOn ?? "never";
 					result.wakeDisposition = publishShellResult ? "suppressed" : "session-suppressed";
 					if (!publishShellResult) result.outputSuppressed = true;
@@ -1049,6 +1052,10 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			if (publishShellResult && !wakeDelivered && (!quietShellResult || Boolean(wake)) && isSessionActive(ctx, generation)) {
 				void runInBackground(() => recordMessage(shellFinishedText(taskId, result, task!), { task, result }),
 					ctx, generation, `Failed to display scheduled command ${taskId} result`);
+			} else if (publishShellResult && !wake && outcomeNotice && ctx.hasUI && isSessionActive(ctx, generation)) {
+				const notice = outcomeNotice;
+				void runInBackground(() => ctx.ui.notify(notice.message, notice.level),
+					ctx, generation, `Failed to show scheduled command ${taskId} outcome`);
 			}
 		} catch (error: any) {
 			// If even failure persistence fails, the background boundary will
