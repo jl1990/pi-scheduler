@@ -51,7 +51,7 @@ test("the widget is one component below the editor, expanded by default, and rep
 		assert.deepEqual({ ...options }, { placement: "belowEditor" });
 		const lines = ui.lines();
 		assert.equal(lines[0], "⏰ 2 scheduled ▾");
-		assert.match(lines[1], /^ {2}✓ Nightly notify\/once in (59m \d+s|1h) \(at .+\) runs=0$/);
+		assert.match(lines[1], /^ {2}✓ Nightly notify\/once in (59m \d+s|1h) \((tomorrow )?at \d{2}:\d{2}\) runs=0$/);
 		assert.match(lines[2], /^ {2}✓ Later notify\/once /);
 		assert.equal(lines.length, 3);
 		// Pi invalidates components on theme changes; the widget has no cached render to drop.
