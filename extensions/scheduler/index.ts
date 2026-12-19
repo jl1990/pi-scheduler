@@ -1400,7 +1400,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			timeoutMs: Type.Optional(Type.Number({ description: "Shell timeout in milliseconds.", minimum: 1000 })),
 			wakeOn: Type.Optional(StringEnum(WAKE_ON, { description: "For shell actions: when to wake the agent. 'change' wakes after the first run only when stdout, stderr, exit status, or killed state changes. Default always if a prompt is configured, otherwise never." })),
 			stopOn: Type.Optional(StringEnum(STOP_ON, { description: "For shell actions: disable a recurring task after a matching result. Default never." })),
-			quiet: Type.Optional(Type.Boolean({ description: "For shell actions: suppress the start notification and non-waking completion notices. Defaults to true when wakeOn is not 'always'; set false to restore them." })),
+			quiet: Type.Optional(Type.Boolean({ description: "For shell actions: suppress the start notification and non-waking completion notices. Defaults to true for interval and cron tasks whose wakeOn is not 'always' (false for once); set false to restore them." })),
 			followUpPrompt: Type.Optional(
 				Type.String({ description: "For shell actions: generic follow-up instruction sent with stdout/stderr." }),
 			),

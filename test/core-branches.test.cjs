@@ -1365,4 +1365,14 @@ test("formatTaskList distinguishes active from all tasks, handles emptiness and 
 	assert.match(withHistory, /  · a1 success 2026-07-05T11:00:00.000Z \(12ms\) wake=delivered/);
 	assert.match(withHistory, /  · a2 unknown 2026-07-05T11:05:00.000Z \(3ms\)$/);
 	assert.doesNotMatch(formatTaskList([active], NOW), /a1/);
+
+	active.history = [
+		{ attemptId: "a3", outcome: { status: "error", exitCode: 127, killed: false }, completedAt: "2026-07-05T11:10:00.000Z", durationMs: 4, wakeDisposition: "suppressed" },
+		{ attemptId: "a4", outcome: { status: "error", exitCode: 2, killed: true }, completedAt: "2026-07-05T11:15:00.000Z", durationMs: 5 },
+		{ attemptId: "a5", outcome: { status: "success", exitCode: 0, killed: false }, completedAt: "2026-07-05T11:20:00.000Z", durationMs: 6 },
+	];
+	const withExitCodes = formatTaskList([active], NOW, { includeHistory: true });
+	assert.match(withExitCodes, /  · a3 error exit=127 2026-07-05T11:10:00.000Z \(4ms\) wake=suppressed/);
+	assert.match(withExitCodes, /  · a4 error exit=2 killed 2026-07-05T11:15:00.000Z \(5ms\)$/m);
+	assert.match(withExitCodes, /  · a5 success exit=0 2026-07-05T11:20:00.000Z \(6ms\)$/);
 });

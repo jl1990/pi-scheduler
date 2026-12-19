@@ -35,6 +35,34 @@ test("isShellTaskQuiet resolves explicit overrides and wakeOn-based defaults", (
 	assert.equal(core.isShellTaskQuiet({ action: "shell", wakeOn: "success" }), true);
 });
 
+test("one-shot shell tasks are not quiet by default because their single completion notice is the only report", () => {
+	assert.equal(core.isShellTaskQuiet({ action: "shell", type: "once" }), false);
+	assert.equal(core.isShellTaskQuiet({ action: "shell", type: "once", wakeOn: "failure" }), false);
+	assert.equal(core.isShellTaskQuiet({ action: "shell", type: "once", wakeOn: "never" }), false);
+	assert.equal(core.isShellTaskQuiet({ action: "shell", type: "once", quiet: true }), true);
+	assert.equal(core.isShellTaskQuiet({ action: "shell", type: "interval", wakeOn: "failure" }), true);
+	assert.equal(core.isShellTaskQuiet({ action: "shell", type: "cron", wakeOn: "never" }), true);
+});
+
+test("a one-shot non-waking shell run still reports its start and exit code", async () => {
+	const timers = controlledTimers();
+	const runtime = await harness(ROOT, async () => ({ code: 0, stdout: "ok\n", stderr: "", killed: false }), timers.sandbox);
+	const { notifications } = attachUI(runtime);
+	try {
+		await runtime.start();
+		await runtime.call("schedule_task", { action: "shell", type: "once", schedule: "0.02s", command: "echo once" });
+		await timers.runNext(runtime);
+
+		assert.equal(notifications.filter((n) => n.message === "Running scheduled command: echo once").length, 1);
+		assert.equal(runtime.wakes.length, 0);
+		assert.equal(runtime.messages.length, 1);
+		assert.equal(runtime.messages[0].options.triggerTurn, false);
+		assert.match(runtime.messages[0].message.content, /finished with exit code 0: echo once/);
+	} finally {
+		await runtime.close();
+	}
+});
+
 test("quiet is shell-only on create and update, persists through sanitize, and drops on action change", () => {
 	assert.throws(
 		() => core.createScheduledTask({ action: "notify", schedule: "5m", message: "hi", quiet: true }, NOW),
@@ -144,8 +172,8 @@ test("waking runs still deliver wakes normally under default quiet and verbose p
 	try {
 		await runtime.start();
 		await runtime.call("schedule_task", {
-			action: "shell", type: "once", schedule: "0.02s", command: "fail-cmd",
-			wakeOn: "failure", failurePrompt: "Fix failure.",
+			action: "shell", type: "interval", schedule: "0.02s", command: "fail-cmd",
+			wakeOn: "failure", failurePrompt: "Fix failure.", maxRuns: 1,
 		});
 		await timers.runNext(runtime);
 		assert.equal(notifications.filter((n) => n.message.includes("Running scheduled command: fail-cmd")).length, 0);

@@ -1077,6 +1077,8 @@ function hasShellFollowUpPrompt(task) {
 
 function isShellTaskQuiet(task) {
 	if (typeof task.quiet === "boolean") return task.quiet;
+	// A one-shot reports once, so its notice cannot pile up; keep it unless asked.
+	if (task.type === "once") return false;
 	return normalizeWakeOn(task.wakeOn, hasShellFollowUpPrompt(task)) !== "always";
 }
 
@@ -1173,7 +1175,11 @@ function formatTaskList(tasks, nowValue = new Date(), options = {}) {
 	for (const task of list) {
 		lines.push(formatTaskLine(task, nowValue));
 		if (options.includeHistory && task.history?.length) {
-			for (const run of task.history) lines.push(`  · ${run.attemptId} ${run.outcome?.status ?? "unknown"} ${run.completedAt} (${run.durationMs}ms)${run.wakeDisposition ? ` wake=${run.wakeDisposition}` : ""}`);
+			for (const run of task.history) {
+				const exit = Number.isSafeInteger(run.outcome?.exitCode) ? ` exit=${run.outcome.exitCode}` : "";
+				const killed = run.outcome?.killed === true ? " killed" : "";
+				lines.push(`  · ${run.attemptId} ${run.outcome?.status ?? "unknown"}${exit}${killed} ${run.completedAt} (${run.durationMs}ms)${run.wakeDisposition ? ` wake=${run.wakeDisposition}` : ""}`);
+			}
 		}
 	}
 	return lines.join("\n");
