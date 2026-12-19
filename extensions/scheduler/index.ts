@@ -616,21 +616,26 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		return !isRunOwnerActive(wake);
 	}
 
-	function expireOldWakes(current: ScheduledTask[], wakes: PendingWake[]): void {
-		const cutoff = Date.now() - PENDING_WAKE_TTL_MS;
+	function expirable(wake: PendingWake, now = Date.now()): boolean {
 		// A live PID in another process proves nothing: the OS may have given a
 		// dead owner's PID to an unrelated program. Only schedulers in this
 		// process are known to be alive. A scheduler elsewhere that still holds
 		// the wake in memory delivers it anyway and records the real outcome.
-		const heldHere = (wake: PendingWake) => wake.pid === process.pid && coordination.liveWakeOwners.has(wake.instanceId);
-		const expired = wakes.filter(wake => Date.parse(wake.createdAt) < cutoff && !heldHere(wake));
-		discardWakes(current, wakes, expired, "expired");
+		const heldHere = wake.pid === process.pid && coordination.liveWakeOwners.has(wake.instanceId);
+		return Date.parse(wake.createdAt) < now - PENDING_WAKE_TTL_MS && !heldHere;
+	}
+
+	function expireOldWakes(current: ScheduledTask[], wakes: PendingWake[]): void {
+		const now = Date.now();
+		discardWakes(current, wakes, wakes.filter(wake => expirable(wake, now)), "expired");
 	}
 
 	async function recoverWakes(snapshot: PendingWake[], ctx: ExtensionContext, generation: number): Promise<void> {
 		const sessionFile = currentSessionFile(ctx);
 		const available = (wake: PendingWake) => wake.sessionFile === sessionFile && orphaned(wake);
-		if (!snapshot.some(available)) return;
+		// The periodic refresh also expires old wakes nobody here can recover,
+		// such as one whose PID the OS gave to another program.
+		if (!snapshot.some(wake => available(wake) || expirable(wake))) return;
 		// Recheck under the shared lock. Only the winning process queues these
 		// records, and another process may take over if it exits before ack.
 		const { result: claimed } = await store.transact((current: ScheduledTask[], wakes: PendingWake[]) => {
