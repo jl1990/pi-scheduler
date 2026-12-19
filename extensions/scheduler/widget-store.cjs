@@ -4,9 +4,7 @@ const { mkdir, readFile, rename, rm, writeFile } = require("node:fs/promises");
 const { dirname, join } = require("node:path");
 const { randomUUID } = require("node:crypto");
 
-/* node:coverage disable */
-function ignoreCleanupError() {}
-/* node:coverage enable */
+function ignoreError() {}
 
 function parseStoredPreference(value) {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -19,6 +17,10 @@ function createWidgetStore(options) {
 	let pendingWrite = Promise.resolve();
 
 	async function read() {
+		// A click persists in the background; wait for it so a quick session
+		// switch does not restore the previous mode. A failed write is already
+		// reported by its caller and leaves the last good file in place.
+		await pendingWrite.catch(ignoreError);
 		try {
 			const raw = await readFile(widgetFile, "utf8");
 			return parseStoredPreference(JSON.parse(raw));
@@ -39,7 +41,7 @@ function createWidgetStore(options) {
 			await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
 			await rename(tmp, widgetFile);
 		} catch (error) {
-			await rm(tmp, { force: true }).catch(ignoreCleanupError);
+			await rm(tmp, { force: true }).catch(ignoreError);
 			throw error;
 		}
 	}

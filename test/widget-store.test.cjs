@@ -2,7 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } = require("node:fs/promises");
+const { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { createWidgetStore } = require("../extensions/scheduler/widget-store.cjs");
@@ -92,6 +92,35 @@ test("a failed write cleans up its temp file and does not block later writes", a
 		await store.write({ enabled: true, collapsed: true });
 		assert.deepEqual(await store.read(), { enabled: true, collapsed: true });
 	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("a read waits for writes still in flight so a quick session switch sees the latest mode", async () => {
+	const dir = await makeTempDir();
+	try {
+		const store = createWidgetStore({ stateFile: join(dir, "tasks.json") });
+		await store.write({ enabled: true, collapsed: false });
+		const pending = store.write({ enabled: true, collapsed: true });
+		assert.deepEqual(await store.read(), { enabled: true, collapsed: true });
+		await pending;
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("a read after a failed in-flight write falls back to what is on disk", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async () => {
+	const dir = await makeTempDir();
+	try {
+		const store = createWidgetStore({ stateFile: join(dir, "tasks.json") });
+		await store.write({ enabled: true, collapsed: false });
+		// A read-only directory makes the temp-file write fail but keeps widget.json readable.
+		await chmod(dir, 0o500);
+		const failed = assert.rejects(store.write({ enabled: false, collapsed: false }));
+		assert.deepEqual(await store.read(), { enabled: true, collapsed: false });
+		await failed;
+	} finally {
+		await chmod(dir, 0o700);
 		await rm(dir, { recursive: true, force: true });
 	}
 });
