@@ -858,7 +858,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		if (task.action !== "shell") throw new Error(`Unsupported scheduled action: ${task.action}`);
 		const cwd = task.cwd || ctx.cwd;
 		const timeout = task.timeoutMs ?? DEFAULT_SHELL_TIMEOUT_MS;
-		if (ctx.hasUI) ctx.ui.notify(`Running scheduled command: ${task.command}`, "info");
+		if (ctx.hasUI && !core.isShellTaskQuiet(task)) ctx.ui.notify(`Running scheduled command: ${task.command}`, "info");
 
 		// fireTask checks the signal right before calling this, with no await in between.
 		const result = await pi.exec("bash", ["-lc", task.command], { cwd, timeout, signal });
@@ -963,6 +963,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			}
 			result.attemptId = attemptId;
 			let publishShellResult = false;
+			let quietShellResult = false;
 			let wakeRequested = false;
 			let wake: PendingWake | undefined;
 			await transactTasks((current, wakes) => {
@@ -980,6 +981,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				if (task?.action === "shell" && !result.superseded
 					&& !shellAttemptStopped(persisted, attemptId) && persisted.status === "running") {
 					publishShellResult = isSessionActive(ctx, generation);
+					quietShellResult = core.isShellTaskQuiet(persisted);
 					result.wakeReason = persisted.wakeOn ?? "never";
 					result.wakeDisposition = publishShellResult ? "suppressed" : "session-suppressed";
 					if (!publishShellResult) result.outputSuppressed = true;
@@ -1044,7 +1046,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				}
 				await persistWakeDisposition(taskId, attemptId, result.wakeDisposition, result.wakeError);
 			}
-			if (publishShellResult && !wakeDelivered && isSessionActive(ctx, generation)) {
+			if (publishShellResult && !wakeDelivered && (!quietShellResult || Boolean(wake)) && isSessionActive(ctx, generation)) {
 				void runInBackground(() => recordMessage(shellFinishedText(taskId, result, task!), { task, result }),
 					ctx, generation, `Failed to display scheduled command ${taskId} result`);
 			}
@@ -1417,6 +1419,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			timeoutMs: Type.Optional(Type.Number({ description: "Shell timeout in milliseconds.", minimum: 1000 })),
 			wakeOn: Type.Optional(StringEnum(WAKE_ON, { description: "For shell actions: when to wake the agent. 'change' wakes after the first run only when stdout, stderr, exit status, or killed state changes. Default always if a prompt is configured, otherwise never." })),
 			stopOn: Type.Optional(StringEnum(STOP_ON, { description: "For shell actions: disable a recurring task after a matching result. Default never." })),
+			quiet: Type.Optional(Type.Boolean({ description: "For shell actions: suppress the start notification and non-waking completion notices. Defaults to true for interval and cron tasks whose wakeOn is not 'always' (false for once); set false to restore them." })),
 			followUpPrompt: Type.Optional(
 				Type.String({ description: "For shell actions: generic follow-up instruction sent with stdout/stderr." }),
 			),
@@ -1519,6 +1522,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			timeoutMs: Type.Optional(Type.Number({ minimum: 1000 })),
 			wakeOn: Type.Optional(StringEnum(WAKE_ON)),
 			stopOn: Type.Optional(StringEnum(STOP_ON)),
+			quiet: Type.Optional(Type.Boolean()),
 			followUpPrompt: Type.Optional(Type.String()),
 			successPrompt: Type.Optional(Type.String()),
 			failurePrompt: Type.Optional(Type.String()),

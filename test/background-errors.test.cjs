@@ -72,6 +72,7 @@ for (const scenario of ["timeout", "cron", "invalid-cron", "throwing-reporter", 
 					await h.call('schedule_task', {
 						action: scenario === 'completion' ? 'shell' : 'notify', command: 'check', message: 'test', scope: 'session',
 						type: cron ? 'cron' : 'once', schedule: cron ? '* * * * *' : '0.01s',
+						...(scenario === 'completion' ? { quiet: false } : {}),
 						...(scenario === 'expiry' ? { expiresIn: '1s' } : {}),
 					});
 					if (scenario !== 'invalid-cron') {

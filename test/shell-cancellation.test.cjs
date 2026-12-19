@@ -104,7 +104,7 @@ test("cancelling one attempt leaves an unrelated running shell alone", async () 
 	try {
 		const stopped = await startRun(h, { command: "first" });
 		const other = (await h.call("schedule_task", {
-			action: "shell", type: "once", schedule: "0.03s", command: "second", wakeOn: "never",
+			action: "shell", type: "once", schedule: "0.03s", command: "second", wakeOn: "never", quiet: false,
 		})).details.task.id;
 		await until(() => signals.size === 2, "both shells started");
 		const cancellation = await h.call("cancel_scheduled_task", { id: stopped });
