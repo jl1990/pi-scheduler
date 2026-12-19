@@ -22,14 +22,16 @@ function installedPiPackage() {
 	throw new Error(`Could not locate Pi coding-agent package from ${bin}`);
 }
 
-async function startLivePi({ beforeBind, persistent = false, extraExtensions = [] } = {}) {
+// agentDir reuses another live session's state (the caller cleans it up);
+// sessionStartEvent and uiContext reproduce Pi's session switches and a UI.
+async function startLivePi({ beforeBind, persistent = false, extraExtensions = [], agentDir: sharedAgentDir, sessionStartEvent, uiContext } = {}) {
 	const codingAgent = process.env.PI_SCHEDULER_PI_PACKAGE || installedPiPackage();
 	const sdk = await import(pathToFileURL(path.join(codingAgent, "dist/index.js")));
 	const requireFromPi = createRequire(path.join(codingAgent, "package.json"));
 	const typebox = process.env.PI_SCHEDULER_TYPEBOX_PACKAGE || requireFromPi.resolve("typebox/value");
 	const { Value } = await import(pathToFileURL(typebox));
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-scheduler-live-cwd-"));
-	const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-scheduler-live-agent-"));
+	const agentDir = sharedAgentDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "pi-scheduler-live-agent-"));
 	const stateFile = path.join(agentDir, "tasks.json");
 	const previousOffline = process.env.PI_OFFLINE;
 	const previousStateFile = process.env.PI_SCHEDULER_STATE_FILE;
@@ -46,7 +48,7 @@ async function startLivePi({ beforeBind, persistent = false, extraExtensions = [
 				if (previousStateFile === undefined) delete process.env.PI_SCHEDULER_STATE_FILE;
 				else process.env.PI_SCHEDULER_STATE_FILE = previousStateFile;
 				fs.rmSync(cwd, { recursive: true, force: true });
-				fs.rmSync(agentDir, { recursive: true, force: true });
+				if (!sharedAgentDir) fs.rmSync(agentDir, { recursive: true, force: true });
 			}
 		}
 	}
@@ -63,10 +65,11 @@ async function startLivePi({ beforeBind, persistent = false, extraExtensions = [
 		noTools: "all",
 		resourceLoader: loader,
 		sessionManager: persistent ? sdk.SessionManager.create(cwd, agentDir) : sdk.SessionManager.inMemory(cwd),
+		sessionStartEvent,
 	});
 	session = created.session;
 	await beforeBind?.({ session, stateFile, cwd });
-	await session.bindExtensions({});
+	await session.bindExtensions(uiContext ? { uiContext } : {});
 	const runner = session.extensionRunner;
 	const tools = sdk.wrapRegisteredTools(runner.getAllRegisteredTools(), runner);
 	return {
