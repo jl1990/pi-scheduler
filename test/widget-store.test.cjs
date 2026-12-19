@@ -122,3 +122,37 @@ test("a read after a failed in-flight write does not throw and reads what is on 
 		await rm(dir, { recursive: true, force: true });
 	}
 });
+
+test("a state file named widget.json does not share its path with the widget preference", async () => {
+	const dir = await makeTempDir();
+	try {
+		const stateFile = join(dir, "widget.json");
+		const store = createWidgetStore({ stateFile });
+		assert.notEqual(store.widgetFile, stateFile);
+		assert.equal(store.widgetFile, join(dir, "widget-preference.json"));
+		await writeFile(stateFile, "{\"tasks\":[]}\n");
+		await store.write({ enabled: true, collapsed: true });
+		assert.equal(await readFile(stateFile, "utf8"), "{\"tasks\":[]}\n");
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("flush waits for queued writes and never rejects", async () => {
+	const dir = await makeTempDir();
+	try {
+		const store = createWidgetStore({ stateFile: join(dir, "tasks.json") });
+		const done = store.write({ enabled: true, collapsed: true });
+		await store.flush();
+		assert.deepEqual(JSON.parse(await readFile(store.widgetFile, "utf8")), { version: 1, enabled: true, collapsed: true });
+		await done;
+
+		await rm(store.widgetFile);
+		await mkdir(store.widgetFile);
+		const failed = assert.rejects(store.write({ enabled: false, collapsed: false }));
+		await store.flush();
+		await failed;
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});

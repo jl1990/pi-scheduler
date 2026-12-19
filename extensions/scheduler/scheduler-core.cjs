@@ -850,7 +850,8 @@ function updateScheduledTask(tasks, idOrPrefix, updates = {}, nowValue = new Dat
 		task.stopOn = normalizeStopOn(updates.stopOn);
 		delete task.stopReason;
 	}
-	if (updates.quiet !== undefined) task.quiet = Boolean(updates.quiet);
+	if (updates.quiet === null) delete task.quiet;
+	else if (updates.quiet !== undefined) task.quiet = Boolean(updates.quiet);
 	if (updates.action !== undefined && task.action !== "shell") {
 		delete task.stopOn;
 		delete task.quiet;

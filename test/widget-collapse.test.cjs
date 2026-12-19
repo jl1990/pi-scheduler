@@ -344,3 +344,16 @@ test("a widget preference write failure surfaces in the UI without blocking live
 		await h.close();
 	}
 });
+
+test("shutdown waits for a click's background save so a reloaded extension reads the new mode", async () => {
+	const { h, ui } = await widgetRuntime();
+	const widgetFile = join(dirname(h.stateFile), "widget.json");
+	try {
+		await schedule(h, "Nightly", "1h");
+		ui.click();
+		await h.events.session_shutdown({}, h.context);
+		assert.deepEqual(JSON.parse(await readFile(widgetFile, "utf8")), { version: 1, enabled: true, collapsed: true });
+	} finally {
+		await h.close();
+	}
+});

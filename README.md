@@ -69,7 +69,7 @@ Use `expiresIn: "2h"` to stop starting new runs after two hours. The absolute de
 | Scope | `session` (default): creating session; `cwd`: sessions in the same project directory; `global`: any session |
 | Limits | `maxRuns` caps executions; `timeoutMs` bounds each shell command; `expiresIn` sets a positive lifetime (for example `2h`) |
 | `stopOn` | For shell actions, stop recurrence after `success`, `failure`, or `never` (default) |
-| `quiet` | For shell actions, suppress start notifications and non-waking completion notices; defaults to `true` for recurring (`interval`/`cron`) tasks whose `wakeOn` is not `always` |
+| `quiet` | For shell actions, suppress start notifications and non-waking completion notices; defaults to `true` for recurring (`interval`/`cron`) tasks whose `wakeOn` is not `always`; update with `quiet: null` to return to that default |
 | `backoff` | Interval-only `{ "factor": 2, "maxInterval": "15m" }` grows the delay after each execution, up to the cap |
 
 Backoff applies to every outcome and persists across restarts. Updating the schedule or backoff, or explicitly enabling a task, resets the delay to the base interval. Set `backoff: null` to return to a fixed interval; remove it explicitly when switching to cron or once. Execution limits still count runs normally.

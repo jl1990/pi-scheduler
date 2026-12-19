@@ -1224,6 +1224,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		if (ctx.hasUI) {
 			ctx.ui.setWidget("scheduler", undefined);
 		}
+		// A reload starts a new store with its own queue; let it read the last click.
+		await widgetStore.flush();
 		activeCtx = undefined;
 		if (droppedHeldWakes.length > 0) {
 			try {
@@ -1529,7 +1531,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			timeoutMs: Type.Optional(Type.Number({ minimum: 1000 })),
 			wakeOn: Type.Optional(StringEnum(WAKE_ON)),
 			stopOn: Type.Optional(StringEnum(STOP_ON)),
-			quiet: Type.Optional(Type.Boolean()),
+			quiet: Type.Optional(Type.Union([Type.Boolean(), Type.Null()], { description: "null removes the override so the wakeOn-based default applies." })),
 			followUpPrompt: Type.Optional(Type.String()),
 			successPrompt: Type.Optional(Type.String()),
 			failurePrompt: Type.Optional(Type.String()),

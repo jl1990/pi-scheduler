@@ -13,14 +13,21 @@ function parseStoredPreference(value) {
 }
 
 function createWidgetStore(options) {
-	const widgetFile = join(dirname(options.stateFile), "widget.json");
+	// A state file that is itself named widget.json must not be overwritten.
+	const preferred = join(dirname(options.stateFile), "widget.json");
+	const widgetFile = preferred === join(options.stateFile) ? join(dirname(options.stateFile), "widget-preference.json") : preferred;
 	let pendingWrite = Promise.resolve();
+
+	// Settles once queued writes finish. A failed write is already reported by
+	// its caller and leaves the last good file in place.
+	function flush() {
+		return pendingWrite.catch(ignoreError);
+	}
 
 	async function read() {
 		// A click persists in the background; wait for it so a quick session
-		// switch does not restore the previous mode. A failed write is already
-		// reported by its caller and leaves the last good file in place.
-		await pendingWrite.catch(ignoreError);
+		// switch does not restore the previous mode.
+		await flush();
 		try {
 			const raw = await readFile(widgetFile, "utf8");
 			return parseStoredPreference(JSON.parse(raw));
@@ -55,7 +62,7 @@ function createWidgetStore(options) {
 		return next;
 	}
 
-	return { widgetFile, read, write };
+	return { widgetFile, read, write, flush };
 }
 
 module.exports = { createWidgetStore };
