@@ -141,3 +141,31 @@ test("without a UI no outcome notice is attempted", async () => {
 	const { runtime } = await watch([0, 2], { wakeOn: "never" }, { ui: false });
 	assert.equal(runtime.messages.length, 0);
 });
+
+test("a UI that throws on the outcome notice does not turn a finished run into a failure", async () => {
+	const timers = controlledTimers();
+	const runtime = await harness(ROOT, async () => ({ code: 2, stdout: "", stderr: "", killed: false }), timers.sandbox);
+	attachUI(runtime);
+	const reported = [];
+	runtime.context.ui.notify = (message, level) => {
+		if (level === "warning") throw new Error("notify broke");
+		reported.push({ message, level });
+	};
+	try {
+		await runtime.start();
+		await runtime.call("schedule_task", { action: "shell", type: "interval", schedule: "0.02s", command: "check", wakeOn: "never", maxRuns: 2 });
+		await timers.runNext(runtime);
+		await new Promise((resolve) => setImmediate(resolve));
+
+		const [task] = await runtime.tasks();
+		assert.equal(task.history.length, 1);
+		assert.equal(task.history[0].outcome.status, "error");
+		assert.equal(task.history[0].outcome.exitCode, 2);
+		assert.equal(task.status, "pending", "the task keeps its schedule");
+		assert.equal(task.lastError, undefined, "the notice failure is not recorded as a run failure");
+		assert.deepEqual(reported.map((n) => n.level), ["error"]);
+		assert.match(reported[0].message, /^Failed to show scheduled command task_[a-z0-9_]+ outcome: notify broke$/);
+	} finally {
+		await runtime.close();
+	}
+});

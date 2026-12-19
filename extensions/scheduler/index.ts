@@ -1053,7 +1053,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				void runInBackground(() => recordMessage(shellFinishedText(taskId, result, task!), { task, result }),
 					ctx, generation, `Failed to display scheduled command ${taskId} result`);
 			} else if (publishShellResult && !wake && outcomeNotice && ctx.hasUI && isSessionActive(ctx, generation)) {
-				ctx.ui.notify(outcomeNotice.message, outcomeNotice.level);
+				const notice = outcomeNotice;
+				void runInBackground(() => ctx.ui.notify(notice.message, notice.level),
+					ctx, generation, `Failed to show scheduled command ${taskId} outcome`);
 			}
 		} catch (error: any) {
 			// If even failure persistence fails, the background boundary will
