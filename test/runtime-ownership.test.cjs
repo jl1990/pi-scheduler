@@ -581,6 +581,17 @@ for (const [name, params] of [["cancel_scheduled_task", {}], ["manage_scheduled_
 	});
 }
 
+for (const [name, remove] of Object.entries({
+	"the remove tool": (h, id) => h.call("manage_scheduled_task", { action: "remove", id }),
+	"/schedule-remove": (h, id) => { notified(h); return h.commands["schedule-remove"].handler(id, h.context); },
+})) test(`${name} also stops the old command of a restored task that has another one`, async (t) => {
+	const { shared, run, first } = await startAndRestore(t, {}, { command: "other" });
+	await remove(first, (await shared.read()).tasks[0].id);
+	assert.equal(run.stopped, true);
+	await first.settle();
+	assert.deepEqual((await shared.read()).tasks, []);
+});
+
 test("only a running command of this session can be stopped without its task", async (t) => {
 	const { run, first, id } = await startAndLoseTask(t, { scope: "session" });
 	await assert.rejects(first.call("manage_scheduled_task", { action: "enable", id }), /not found/);

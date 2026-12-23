@@ -364,6 +364,20 @@ test("a restored state that another Pi has already saved again also counts as re
 	await assertRunsAfterwards(x, x.h);
 });
 
+for (const saved of [false, true]) test(`a newer backup that replaces an older one also counts as restored: ${saved ? "saved" : "not saved"} in between`, async (t) => {
+	const x = await restoredWhileOtherRuns(t);
+	const date = (ago) => new Date(Date.now() - ago).toISOString();
+	await x.shared.write({ revision: 20, updatedAt: date(90_000) });
+	await x.h.refresh();
+	if (saved) await x.shared.store.transact(() => {});
+	await x.h.refresh();
+	x.time.offset += 11_000;
+	await x.shared.write({ ...x.backup, revision: 30, updatedAt: date(60_000) });
+	await x.h.refresh();
+	await assertHeld(x, x.h);
+	await assertRunsAfterwards(x, x.h);
+});
+
 test("a backup that replaces a new state file also counts as restored", async (t) => {
 	const x = await restoredWhileOtherRuns(t);
 	await fs.rm(x.shared.file);
@@ -378,8 +392,9 @@ test("a backup that replaces a new state file also counts as restored", async (t
 });
 
 // The clocks of the disk, and of another computer that saves there, can differ.
+// Its first save after a restore can look like another one, but no later ones.
 for (const [when, first] of [["is saved", { revision: 101, ago: 0 }], ["was restored", { revision: 50, ago: 60_000 }]]) {
-	test(`commands do not wait because of the date of what others save after a state ${when}`, async (t) => {
+	test(`commands do not wait again and again because of the date of what others save after a state ${when}`, async (t) => {
 		const time = monotonic();
 		const runs = [];
 		const shared = await sharedState(t, { revision: 99 });
@@ -389,7 +404,10 @@ for (const [when, first] of [["is saved", { revision: 101, ago: 0 }], ["was rest
 		await save(first.revision, first.ago);
 		await h.refresh();
 		time.offset += 11_000;
-		await save(first.revision + 1, first.ago + 8_000, [makeTask({ action: "shell", command: "slow", scope: "global", due: -1000 })]);
+		await save(first.revision + 1, first.ago + 8_000);
+		await h.refresh();
+		time.offset += 11_000;
+		await save(first.revision + 2, first.ago + 16_000, [makeTask({ action: "shell", command: "slow", scope: "global", due: -1000 })]);
 		await h.refresh();
 		await until(() => runs.length > 0, "run");
 	});

@@ -338,19 +338,21 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		}
 	}
 
-	// Revisions only grow, so a state with an older one was restored. A file that was
-	// deleted starts again at the first revision. Up to the highest one from before
-	// that, a backup is told by its date. Later the date does not count, because
-	// another computer that saves here can have another clock. After a missing file,
-	// or in a process that starts, the store can tell by the file.
+	// Revisions only grow, so a state with an older one was restored. After that, or
+	// if the file was deleted, they go on from a lower one. Up to the highest one from
+	// before, a further backup is told by its date. Later the date does not count,
+	// because another computer that saves here can have another clock. After a missing
+	// file, or in a process that starts, the store can tell by the file.
 	function noticeRestore({ revision, identity, savedAt, restoredAt }: SeenState): void {
 		const seen = coordination.seenStates.get(STATE_FILE);
-		const backdated = revision <= seen?.highest && savedAt! < seen.savedAt;
+		const backdated = revision <= seen?.highest && savedAt! < seen.latest;
 		const older = seen?.identity ? revision <= seen.revision || backdated : Date.now() - restoredAt! < RESTORED_HOLD_MS;
 		const restored = older && identity && identity !== seen?.identity;
 		const holdUntil = restored ? performance.now() + RESTORED_HOLD_MS : seen?.holdUntil ?? 0;
-		const highest = backdated ? revision : Math.max(revision, seen?.highest ?? 0);
-		coordination.seenStates.set(STATE_FILE, { revision, highest, identity, savedAt, holdUntil });
+		// Only once by the date alone, so that such a clock cannot renew the wait for ever.
+		const highest = backdated && revision > seen.revision ? revision : Math.max(revision, seen?.highest ?? 0);
+		const latest = Math.max(savedAt || 0, seen?.latest ?? 0);
+		coordination.seenStates.set(STATE_FILE, { revision, highest, latest, identity, holdUntil });
 	}
 
 	// Another process may be running a command that a restored state lists as pending.
@@ -1555,6 +1557,14 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		return unlisted.includes(removed) ? core.cancelScheduledTask(unlisted, removed.id) : core.removeScheduledTask(current, removed.id);
 	}
 
+	// A command that this process still runs can belong to an earlier state of the task.
+	function forgetTask(id: string): void {
+		clearHandle(id);
+		for (const { stateFile, claim, controller } of coordination.liveAttempts.values()) {
+			if (stateFile === STATE_FILE && claim?.id === id) controller.abort();
+		}
+	}
+
 	pi.registerMessageRenderer("scheduled-task", (message, options, theme) => {
 		if (message.details?.kind === "shell-wake") {
 			return renderShellWakeMessage(message, options, theme);
@@ -1810,7 +1820,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			const id = args.trim();
 			try {
 				const removed = await mutateVisibleTask(ctx, id, (...lists) => removeVisibleTask(...lists, id));
-				clearHandle(removed.id);
+				forgetTask(removed.id);
 				ctx.ui.notify(`Removed scheduled task ${removed.id}`, "info");
 			} catch (error: any) {
 				ctx.ui.notify(error?.message ?? String(error), "error");
@@ -2031,7 +2041,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				if (updates.scope === "cwd") updates.scopeCwd = ctx.cwd;
 				return core.updateScheduledTask(visible, params.id, updates, new Date());
 			});
-			if (params.action === "remove") clearHandle(task.id);
+			if (params.action === "remove") forgetTask(task.id);
 			const finished = params.action === "update" && ["fired", "failed", "cancelled"].includes(task.status)
 				? `. The task is finished (${task.status}) and will not run; ${core.stepsToEnable(task)} to run it again.`
 				: "";
