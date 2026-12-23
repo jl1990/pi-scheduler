@@ -34,6 +34,12 @@ async function startLivePi({ beforeBind, persistent = false, extraExtensions = [
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-scheduler-live-cwd-"));
 	const agentDir = sharedAgentDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "pi-scheduler-live-agent-"));
 	const stateFile = path.join(agentDir, "tasks.json");
+	// Pi rejects a prompt without a usable model. Name one that does not depend on
+	// the keys of this environment; its requests are blocked below.
+	fs.writeFileSync(path.join(agentDir, "models.json"), JSON.stringify({ providers: { stub: {
+		baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "stub", models: [{ id: "m" }],
+	} } }));
+	fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "m" }));
 	const previousOffline = process.env.PI_OFFLINE;
 	const previousStateFile = process.env.PI_SCHEDULER_STATE_FILE;
 	process.env.PI_OFFLINE = "1";
@@ -69,7 +75,7 @@ async function startLivePi({ beforeBind, persistent = false, extraExtensions = [
 		sessionStartEvent,
 	});
 	session = created.session;
-	// Pi selects a model by itself when a provider key is in the environment.
+	if (session.model?.provider !== "stub") throw new Error(`Live tests must not use the model ${session.model?.provider}/${session.model?.id}`);
 	// Turns run through Pi's real agent loop, so block the request itself.
 	let modelRequests = 0;
 	session.agent.streamFunction = () => {

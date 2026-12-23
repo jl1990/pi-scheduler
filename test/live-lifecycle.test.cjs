@@ -70,23 +70,28 @@ test("real Pi: the wake of a command that was running at /reload arrives once af
 	} finally { await pi.close(); }
 });
 
-test("real Pi: a wake held at /reload arrives once afterwards", opts, async (t) => {
+test("real Pi: a wake held at /reload arrives once afterwards, behind the prompt that Pi was preparing", opts, async (t) => {
 	const pi = await startLivePi({ persistent: true, extraExtensions: [path.join(__dirname, "fixtures/slow-input.ts")] });
 	let release;
 	globalThis.__schedulerTestInput = () => new Promise((resolve) => { release = resolve; });
 	try {
 		const runs = recordRuns(t, pi.session);
 		// Pi does not reload during a turn, so hold the wake with a prompt it is still preparing.
-		const prompt = pi.session.prompt("typed text").catch(() => {});
+		const prompt = pi.session.prompt("typed text");
+		prompt.catch(() => {}); // reported by the await below
 		await until(() => release, "prompt being prepared");
 		await call(pi, "schedule_task", { action: "prompt", schedule: "0.05s", prompt: "held wake" });
 		await until(() => lastRun(pi)?.wakeDisposition === "pending", "wake held");
 		await pi.session.reload();
-		await until(() => lastRun(pi)?.wakeDisposition === "delivered", "delivered after the reload", REFRESHED);
+		await new Promise((resolve) => setTimeout(resolve, 6000)); // past the next refresh
+		assert.deepEqual(runs, [], "a turn now would make Pi reject the prompt");
 		release();
 		await prompt;
+		await until(() => lastRun(pi)?.wakeDisposition === "delivered", "delivered after the reload", REFRESHED);
 		await until(() => pi.session.isIdle, "turns finished");
-		assert.equal(runs.filter((text) => text.includes("held wake")).length, 1);
+		assert.equal(runs.length, 2);
+		assert.match(runs[0], /typed text/);
+		assert.match(runs[1], /held wake/);
 	} finally {
 		globalThis.__schedulerTestInput = undefined;
 		release?.();

@@ -264,7 +264,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	let expiryHandles = new Map<string, NodeJS.Timeout>();
 	let activeCtx: ExtensionContext | undefined;
 	let sessionGeneration = 0;
-	let stateRevision = -1;
+	// The state in memory: which revision and contents of tasks.json it comes from.
+	let installed: { revision: number; identity?: string } = { revision: -1 };
 	let widgetEnabled = true;
 	let widgetCollapsed = false;
 	let renderedWidget: string | undefined;
@@ -288,6 +289,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	let catchUp = { windowHours: 0, maxFire: 0, remaining: 0, running: false };
 	// Runs from the user's input until its turn starts.
 	let promptHold: ReturnType<typeof setTimeout> | undefined;
+	let promptHoldUntil = 0;
 	// Pi was just launched and may have a prompt from its command line to send.
 	let launching = false;
 	// Set when a shutdown leaves unsent wakes for the next instance to recover.
@@ -304,50 +306,51 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			|| task.enabled === false || task.status === "cancelled";
 	}
 
-	function installSnapshot(nextTasks: ScheduledTask[], revision: number): void {
-		const restored = revision < stateRevision;
+	function installSnapshot({ tasks: nextTasks, revision, identity }: { tasks: ScheduledTask[]; revision: number; identity: string }): void {
+		const restored = revision <= installed.revision && identity !== installed.identity;
+		const first = installed.revision < 0;
 		tasks = nextTasks;
-		stateRevision = revision;
+		installed = { revision, identity };
 		for (const [attemptId, attempt] of coordination.liveAttempts) {
 			if (attempt.stateFile !== STATE_FILE) continue;
 			const task = tasks.find((candidate) => candidate.id === attempt.taskId);
 			// A restored file counts revisions from a lower number. A command that it
 			// does not list any more is left to finish.
-			if (restored && attempt.revision !== Infinity && task?.runOwner?.attemptId === attemptId) attempt.revision = revision;
+			if ((restored || (first && revision < attempt.revision)) && attempt.revision !== Infinity) attempt.revision = task?.runOwner?.attemptId === attemptId ? revision : Infinity;
 			// Another instance's attempt can be newer than this snapshot.
 			if (revision >= attempt.revision && shellAttemptStopped(task, attemptId)) attempt.controller.abort();
 		}
 	}
 
 	async function loadTasks(): Promise<boolean> {
-		const revisionBeforeRead = stateRevision;
+		const installedBeforeRead = installed;
 		const snapshot = await store.read();
 		return coordination.reconcileSnapshot(
 			snapshot,
-			stateRevision,
+			installed.revision,
 			installSnapshot,
 			() => rescheduleAll(),
-			coordination.wasReplaced(snapshot.revision, revisionBeforeRead, stateRevision),
+			coordination.wasReplaced(snapshot, installedBeforeRead, installed),
 		);
 	}
 
 	// A write that returns an older revision than the installed one is a late
 	// result, or tasks.json was deleted or restored. A new read tells which.
 	async function adoptReplacedState(): Promise<void> {
-		const revisionBeforeRead = stateRevision;
+		const installedBeforeRead = installed;
 		const snapshot = await store.read();
-		if (!coordination.wasReplaced(snapshot.revision, revisionBeforeRead, stateRevision)) return;
-		installSnapshot(snapshot.tasks, snapshot.revision);
+		if (!coordination.wasReplaced(snapshot, installedBeforeRead, installed)) return;
+		installSnapshot(snapshot);
 		rescheduleAll();
 	}
 
 	async function transactTasks<T>(mutator: (current: ScheduledTask[], wakes: PendingWake[]) => T | Promise<T>): Promise<T> {
 		const transaction = await store.transact(mutator);
-		if (transaction.revision >= stateRevision) {
+		if (transaction.revision >= installed.revision) {
 			// Callers rearm for their own change. This is for what others wrote before
 			// it, which no refresh would notice any more.
-			const includesOtherWrites = stateRevision >= 0 && transaction.revision !== stateRevision + 1;
-			installSnapshot(transaction.tasks, transaction.revision);
+			const includesOtherWrites = installed.revision >= 0 && transaction.previousIdentity !== installed.identity;
+			installSnapshot(transaction);
 			if (includesOtherWrites) rescheduleAll();
 		} else {
 			// The write itself succeeded. If this fails, the refresh loop repeats and reports it.
@@ -384,6 +387,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	function holdWakesForPrompt(ctx: ExtensionContext, limitMs: number): void {
 		const generation = sessionGeneration;
 		releasePromptHold();
+		promptHoldUntil = Date.now() + limitMs;
 		promptHold = setTimeout(() => {
 			promptHold = undefined;
 			scheduleWakeDrain(ctx, generation);
@@ -579,7 +583,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		if (!ctx || !isSessionActive(ctx, generation)) return;
 		await coordination.refreshSchedulerState({
 			store,
-			currentRevision: () => stateRevision,
+			installed: () => installed,
 			isOwnerActive: isRunOwnerActive,
 			recoverWakes: (wakes: PendingWake[]) => recoverWakes(wakes, ctx, generation),
 			recoverInterrupted: (current: ScheduledTask[], now: Date, options: any) => {
@@ -622,11 +626,18 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		refreshLoop.start(generation);
 	}
 
+	// A restored state file can list a task as pending while this scheduler, or an
+	// earlier one in this process, still runs it.
+	function isFiring(taskId: string): boolean {
+		return firing.has(taskId) || [...coordination.liveAttempts.values()]
+			.some((attempt) => attempt.stateFile === STATE_FILE && attempt.taskId === taskId && attempt.claimed);
+	}
+
 	// Timers do not count the time a machine sleeps or a change of its clock, so
 	// the refresh also looks for tasks that are overdue.
 	function rearmOverdueTasks(ctx: ExtensionContext, generation: number): void {
 		for (const task of core.dueTasks(tasks, new Date())) {
-			if (task.type === "cron" || task.runOwner || firing.has(task.id) || !taskRunsHere(task, ctx)) continue;
+			if (task.type === "cron" || task.runOwner || isFiring(task.id) || !taskRunsHere(task, ctx)) continue;
 			scheduleTaskHandle(task, ctx, generation);
 			scheduleExpiry(task, ctx, generation);
 		}
@@ -638,7 +649,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		const limits = catchUp;
 		if (limits.running) return;
 		const now = new Date();
-		const candidates = tasks.filter((task) => taskRunsHere(task, ctx) && !firing.has(task.id)
+		const candidates = tasks.filter((task) => taskRunsHere(task, ctx) && !isFiring(task.id)
 			// Cron tasks always have nextRun; dueAt covers state from older releases.
 			/* node:coverage ignore next */
 			&& Date.parse(task.nextRun ?? task.dueAt) <= now.getTime() - minOverdueMs);
@@ -1120,13 +1131,13 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		generation = sessionGeneration,
 		claimOptions?: { expectedNextRun?: string; occurrence?: string },
 	): Promise<boolean> {
-		if (!isSessionActive(ctx, generation) || firing.has(taskId)) return false;
+		if (!isSessionActive(ctx, generation) || isFiring(taskId)) return false;
 
 		firing.add(taskId);
 		const attemptId = randomUUID();
 		// Listed before the claim is visible to others. The revision says from which
 		// snapshot on the attempt can be stopped; Infinity means not running yet, or not any more.
-		const attempt = { stateFile: STATE_FILE, taskId, controller: new AbortController(), revision: Infinity };
+		const attempt = { stateFile: STATE_FILE, taskId, controller: new AbortController(), revision: Infinity, claimed: false };
 		coordination.liveAttempts.set(attemptId, attempt);
 		let task: ScheduledTask | undefined;
 		let fallbackCwd: string | undefined;
@@ -1162,6 +1173,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				return { ...candidate, runOwner: { ...candidate.runOwner } };
 			});
 			if (!task) return false;
+			attempt.claimed = true;
 
 			if (!isSessionActive(ctx, generation)) {
 				await transactTasks((current) => {
@@ -1180,7 +1192,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				return false;
 			}
 
-			attempt.revision = stateRevision;
+			attempt.revision = installed.revision;
 			const { signal } = attempt.controller;
 			if (shellAttemptStopped(tasks.find((candidate) => candidate.id === taskId), attemptId)) attempt.controller.abort();
 			let result: Record<string, any>;
@@ -1432,6 +1444,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		releasePromptHold();
 		launching = event?.reason === "startup";
 		if (launching) holdWakesForPrompt(ctx, PROMPT_HOLD_MS);
+		const holdMs = (coordination.promptHolds.get(ctx.sessionManager) ?? 0) - Date.now();
+		coordination.promptHolds.delete(ctx.sessionManager);
+		if (event?.reason === "reload" && holdMs > 0 && ctx.isIdle()) holdWakesForPrompt(ctx, holdMs);
 		const droppedHeldWakes = heldWakes.splice(0);
 		drainRequestedWhileDraining = false;
 		deferredInterruptedWake = false;
@@ -1504,6 +1519,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		lastHeldWakeDispatchedAt = undefined;
 		clearTimers();
 		clearWakeDrainTimer();
+		if (promptHold) coordination.promptHolds.set(ctx.sessionManager, promptHoldUntil);
 		releasePromptHold();
 		stopWidgetTick();
 		refreshLoop.stop();

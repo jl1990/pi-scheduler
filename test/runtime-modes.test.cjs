@@ -95,7 +95,7 @@ function limitTimer() {
 		expire: () => armed.pop().callback(),
 		sandbox: {
 			setTimeout(callback, delay) {
-				if (delay !== 30_000 && delay !== 3_000) return setTimeout(callback, delay);
+				if (delay !== 3_000 && !(delay > 10_000 && delay <= 30_000)) return setTimeout(callback, delay);
 				const handle = { callback, delay };
 				armed.push(handle);
 				return handle;
@@ -237,4 +237,46 @@ test("the end of the launch does not shorten the hold of a prompt, and holds not
 	await h.start("reload");
 	await ready("reload");
 	assert.deepEqual(delays(), []);
+});
+
+test("/reload keeps holding wakes for the prompt that Pi is still preparing", async (t) => {
+	const { h, shared } = await promptTask(t);
+	await h.events.input({ type: "input", text: "hello", source: "interactive" }, h.context);
+	await h.stop("reload");
+	const next = await shared.open();
+	// Pi keeps the session, so both instances see the same session manager.
+	next.context.sessionManager = h.context.sessionManager;
+	await next.start("reload");
+	await next.call("schedule_task", { action: "prompt", prompt: "wake", schedule: "0.01s" });
+	await until(async () => disposition((await shared.read()).tasks[0]) === "pending", "wake held");
+	await next.events.agent_settled({}, next.context);
+	await sleep(20);
+	await next.refresh();
+	assert.deepEqual(next.turns(), [], "starting a turn now makes Pi reject the user's text");
+	await next.events.agent_start({}, next.context);
+	await next.events.agent_settled({}, next.context);
+	await until(() => next.turns().length === 1, "sent after the user's turn");
+});
+
+test("the hold that /reload keeps ends when the first one would have, and is kept only once", async (t) => {
+	const { h, shared } = await promptTask(t);
+	const reloaded = async (from, { idle = true } = {}) => {
+		await from.stop("reload");
+		const limit = limitTimer();
+		const next = await shared.open({ sandbox: limit.sandbox });
+		next.context.sessionManager = h.context.sessionManager;
+		next.context.isIdle = () => idle;
+		await next.start("reload");
+		return { next, delays: limit.armed.map(({ delay }) => delay) };
+	};
+	await h.events.input({ type: "input", text: "hello", source: "interactive" }, h.context);
+	await sleep(50);
+	const second = await reloaded(h);
+	assert.equal(second.delays.length, 1);
+	assert.ok(second.delays[0] > 20_000 && second.delays[0] < 29_990, String(second.delays[0]));
+	await second.next.events.agent_start({}, second.next.context);
+	const third = await reloaded(second.next);
+	assert.deepEqual(third.delays, [], "nothing left to hold");
+	await third.next.events.input({ type: "input", text: "hello", source: "interactive" }, third.next.context);
+	assert.deepEqual((await reloaded(third.next, { idle: false })).delays, [], "its turn already started");
 });

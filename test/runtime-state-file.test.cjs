@@ -356,3 +356,72 @@ test("the widget shows and sorts a skipped cron by its real next run", async (t)
 	assert.match(lines[1], /soon/);
 	assert.match(lines[2], /skipped .* in \d+d/);
 });
+
+test("a restored file that others wrote back up to the same revision is noticed by a refresh", async (t) => {
+	const shared = await sharedState(t, { revision: 41, tasks: [makeTask({ message: "newer" })] });
+	const h = await shared.open();
+	await h.start();
+	const { revision } = await shared.read();
+	await shared.write({ revision: revision - 1, updatedAt: "2026-01-01T00:00:00.000Z" });
+	await shared.store.transact((tasks) => { tasks.push(makeTask({ message: "restored", due: 50 })); });
+	assert.equal((await shared.read()).revision, revision);
+	await h.refresh();
+	await until(() => h.shown().includes("🔔 restored"), "the restored task fires");
+});
+
+test("a write that lands on a restored file at the same revision arms its tasks", async (t) => {
+	const shared = await sharedState(t, { revision: 41, tasks: [makeTask({ action: "prompt", prompt: "wake", due: -1000 })] });
+	const h = await shared.open();
+	let idle = false;
+	h.context.isIdle = () => idle;
+	await h.start();
+	await until(async () => (await shared.read()).pendingWakes.length === 1, "wake held");
+	await h.settle();
+	const { revision } = await shared.read();
+	await shared.write({ revision: revision - 1 });
+	await shared.store.transact((tasks) => { tasks.push(makeTask({ message: "restored", due: 200 })); });
+	idle = true;
+	await h.events.agent_settled({}, h.context); // sends the wake and saves that
+	await until(async () => (await shared.read()).revision > revision, "saved");
+	await until(() => h.shown().includes("🔔 restored"), "the restored task fires");
+});
+
+for (const back of [0, 1]) test(`a command that a state file restored ${back} revisions back no longer lists is not stopped by later writes`, async (t) => {
+	const gate = deferred();
+	const shared = await sharedState(t, { revision: 40, tasks: [makeTask({ action: "shell", command: "slow", due: -1000 })] });
+	let signal;
+	const h = await shared.open({ exec: (_shell, _args, options) => { signal = options.signal; return gate.promise; } });
+	await h.start();
+	await until(() => signal, "started");
+	const { revision } = await shared.read();
+	await shared.write({ revision: revision - back });
+	await h.refresh();
+	for (let n = 0; n < 3; n++) await h.call("schedule_task", { action: "notify", message: "x", schedule: "1h" });
+	assert.equal(signal.aborted, false);
+	gate.resolve({ code: 0, stdout: "", stderr: "" });
+	await h.settle();
+});
+
+test("a last cron occurrence over the catch-up limit is kept for the next session start", async (t) => {
+	const at = new Date(Math.floor((Date.now() - HOUR) / 1000) * 1000);
+	const schedule = `${at.getSeconds()} ${at.getMinutes()} ${at.getHours()} ${at.getDate()} ${at.getMonth() + 1} * ${at.getFullYear()}`;
+	const task = (message) => {
+		const made = makeTask({ message, due: at.getTime() - Date.now() });
+		return Object.assign(made, { type: "cron", schedule, whenText: schedule, nextRun: at.toISOString(), dueAt: at.toISOString() });
+	};
+	const shared = await sharedState(t, { tasks: [task("one"), task("two")] });
+	const env = { PI_SCHEDULER_CATCHUP_MAX: "1" };
+	const first = await shared.open({ env });
+	await first.start();
+	await until(() => first.shown().length === 1, "one caught up");
+	await first.settle();
+	await first.refresh();
+	await first.settle();
+	assert.deepEqual((await shared.read()).tasks.map(({ status }) => status).sort(), ["fired", "pending"]);
+	await first.stop();
+	const second = await shared.open({ env });
+	await second.start();
+	await until(() => second.shown().length === 1, "the other one runs at the next start");
+	await second.settle();
+	assert.deepEqual((await shared.read()).tasks.map(({ status }) => status), ["fired", "fired"]);
+});

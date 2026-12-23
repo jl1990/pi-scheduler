@@ -274,3 +274,18 @@ test("a task that is not running keeps its time when updates switch it off and o
 		assert.equal(tasks[0].nextRun, nextRun, schedule.type);
 	}
 });
+
+test("a saved task that already used up maxRuns does not run again", () => {
+	// 0.11.1 let a finished task be enabled again without raising maxRuns.
+	const saved = (values) => ({ ...make({ action: "prompt", prompt: "p", maxRuns: 1 }), runCount: 1, ...values });
+	for (const [lastStatus, status] of [["success", "fired"], ["error", "failed"]]) {
+		const [task] = core.sanitizeTasks([saved({ lastStatus })], NOW);
+		assert.deepEqual([task.enabled, task.status, task.nextRun], [false, status, undefined]);
+	}
+	const [running] = core.sanitizeTasks([saved({ status: "running" })], NOW);
+	assert.deepEqual([running.enabled, running.status], [true, "running"], "a run in progress finishes");
+	const [disabled] = core.sanitizeTasks([saved({ enabled: false })], NOW);
+	assert.deepEqual([disabled.enabled, disabled.status], [false, "pending"]);
+	const [left] = core.sanitizeTasks([saved({ maxRuns: 2 })], NOW);
+	assert.deepEqual([left.enabled, left.status], [true, "pending"]);
+});

@@ -2,9 +2,9 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { mkdtemp, mkdir, readFile, rm, utimes } = require("node:fs/promises");
+const { mkdtemp, mkdir, readFile, rm, utimes, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
-const { join, resolve } = require("node:path");
+const { dirname, join, resolve } = require("node:path");
 const { spawn } = require("node:child_process");
 const { createTaskStore } = require("../extensions/scheduler/task-store.cjs");
 
@@ -142,7 +142,8 @@ for (const scenario of ["removed", "replaced", "during-read", "during-write"]) {
 					await fs.rmdir(lockDir);
 				}
 				await store.transact(tasks => tasks.push({ id: 'recovered' }));
-				assert.deepEqual(await store.read(), { tasks: [{ id: 'original' }, { id: 'recovered' }], pendingWakes: [], revision: 2 });
+				const { identity: _, ...state } = await store.read();
+				assert.deepEqual(state, { tasks: [{ id: 'original' }, { id: 'recovered' }], pendingWakes: [], revision: 2 });
 			})().catch(error => { console.error(error); process.exitCode = 1; });
 		`;
 		await runNode(script, [modulePath, stateFile, scenario]);
@@ -212,7 +213,8 @@ test("the outbox commits with tasks, survives unrelated writes and rejects malfo
 		throw new Error("rollback");
 	}), /rollback/);
 	await store.transact(tasks => tasks.push({ id: "b" }));
-	assert.deepEqual(await store.read(), { tasks: [{ id: "a" }, { id: "b" }], pendingWakes: [wake], revision: 2 });
+	const { identity: _, ...state } = await store.read();
+	assert.deepEqual(state, { tasks: [{ id: "a" }, { id: "b" }], pendingWakes: [wake], revision: 2 });
 });
 
 test("state is private to the user because it holds prompts and command output", { skip: process.platform === "win32" }, async (t) => {
@@ -246,4 +248,18 @@ test("an undated legacy wake starts its retention period on migration and keeps 
 	const expected = { ...legacy, instanceId: "new-owner", createdAt: migrated.createdAt };
 	assert.deepEqual(JSON.parse(await readFile(stateFile, "utf8")).pendingWakes, [expected]);
 	assert.deepEqual((await store.read()).pendingWakes, [expected]);
+});
+
+test("a state is identified by its contents, also at the same revision", async (t) => {
+	const file = join(await mkdtemp(join(tmpdir(), "pi-scheduler-identity-")), "tasks.json");
+	t.after(() => rm(dirname(file), { recursive: true, force: true }));
+	const store = createTaskStore({ stateFile: file });
+	const empty = await store.read();
+	const first = await store.transact((tasks) => { tasks.push({ id: "a" }); });
+	assert.equal(first.previousIdentity, empty.identity);
+	assert.equal((await store.read()).identity, first.identity);
+	await writeFile(file, JSON.stringify({ version: 2, revision: 1, tasks: [], pendingWakes: [] }));
+	const restored = await store.read();
+	assert.equal(restored.revision, first.revision);
+	assert.notEqual(restored.identity, first.identity);
 });

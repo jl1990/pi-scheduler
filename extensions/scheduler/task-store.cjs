@@ -2,7 +2,7 @@
 
 const { mkdir, readFile, rename, rm, writeFile } = require("node:fs/promises");
 const { dirname } = require("node:path");
-const { randomUUID } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const { createRequire } = require("node:module");
 const lockfile = require("proper-lockfile");
 
@@ -63,6 +63,11 @@ async function withFileLock(file, fn) {
 	}
 }
 
+// Tells two states with the same revision apart, which a restored file can lead to.
+function identityOf(raw) {
+	return createHash("sha256").update(raw).digest("hex");
+}
+
 function createTaskStore(options) {
 	const stateFile = options.stateFile;
 	const sanitize = options.sanitize ?? ((tasks) => tasks);
@@ -78,9 +83,10 @@ function createTaskStore(options) {
 				tasks: sanitize(parsed.tasks ?? parsed),
 				pendingWakes,
 				revision: Number.isSafeInteger(parsed.revision) && parsed.revision >= 0 ? parsed.revision : 0,
+				identity: identityOf(raw),
 			};
 		} catch (error) {
-			if (error?.code === "ENOENT") return { tasks: [], pendingWakes: [], revision: 0 };
+			if (error?.code === "ENOENT") return { tasks: [], pendingWakes: [], revision: 0, identity: "" };
 			throw error;
 		}
 	}
@@ -103,6 +109,7 @@ function createTaskStore(options) {
 			await rm(tmp, { force: true }).catch(ignoreCleanupError);
 			throw error;
 		}
+		return identityOf(payload);
 	}
 
 	async function read() {
@@ -116,8 +123,8 @@ function createTaskStore(options) {
 			const result = await mutator(snapshot.tasks, snapshot.pendingWakes);
 			assertLock();
 			const revision = snapshot.revision + 1;
-			await writeUnlocked(snapshot.tasks, snapshot.pendingWakes, revision, assertLock);
-			return { ...snapshot, revision, result };
+			const identity = await writeUnlocked(snapshot.tasks, snapshot.pendingWakes, revision, assertLock);
+			return { ...snapshot, revision, identity, previousIdentity: snapshot.identity, result };
 		});
 	}
 

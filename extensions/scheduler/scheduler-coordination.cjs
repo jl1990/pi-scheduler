@@ -2,16 +2,17 @@
 
 const { hasUnfinishedAttempt } = require("./scheduler-core.cjs");
 
-// Revisions only grow, so a read that started after a revision was installed and
-// returns an older one means that tasks.json was deleted or restored. That is the
-// state now, unless something else was installed while the read was under way.
-function wasReplaced(readRevision, revisionBeforeRead, currentRevision) {
-	return readRevision < revisionBeforeRead && currentRevision === revisionBeforeRead;
+// Revisions only grow, so a read that started after a state was installed and
+// returns an older revision, or the same one with other contents, means that
+// tasks.json was deleted or restored. That is the state now, unless something
+// else was installed while the read was under way.
+function wasReplaced(read, installedBeforeRead, installed) {
+	return installed === installedBeforeRead && read.revision <= installed.revision && read.identity !== installed.identity;
 }
 
 function reconcileSnapshot(snapshot, currentRevision, install, reconcile, replaced = false) {
 	if (snapshot.revision <= currentRevision && !replaced) return false;
-	install(snapshot.tasks, snapshot.revision);
+	install(snapshot);
 	reconcile();
 	return true;
 }
@@ -21,17 +22,18 @@ function needsInterruptedRunRecovery(tasks, isOwnerActive) {
 }
 
 async function refreshSchedulerState(options) {
-	const revisionBeforeRead = options.currentRevision();
-	let snapshot = await options.store.read();
-	const readRevision = snapshot.revision;
+	const installedBeforeRead = options.installed();
+	const read = await options.store.read();
+	let snapshot = read;
 	if (needsInterruptedRunRecovery(snapshot.tasks, options.isOwnerActive)) {
 		const transaction = await options.store.transact((tasks) =>
 			options.recoverInterrupted(tasks, options.now(), { isOwnerActive: options.isOwnerActive }),
 		);
 		snapshot = transaction;
 	}
-	const replaced = wasReplaced(readRevision, revisionBeforeRead, options.currentRevision());
-	const changed = reconcileSnapshot(snapshot, options.currentRevision(), options.install, options.reconcile, replaced);
+	const installed = options.installed();
+	const replaced = wasReplaced(read, installedBeforeRead, installed);
+	const changed = reconcileSnapshot(snapshot, installed.revision, options.install, options.reconcile, replaced);
 	// A process may have exited without changing the state revision.
 	await options.recoverWakes?.(snapshot.pendingWakes);
 	return changed;
@@ -104,4 +106,8 @@ function sentWakes(stateFile) {
 	return sentWakesByFile.get(stateFile);
 }
 
-module.exports = { liveAttempts, liveWakeOwners, sentWakes, createRefreshLoop, reconcileSnapshot, refreshSchedulerState, runInBackground, wasReplaced };
+// Until when wakes wait for a prompt that Pi is preparing, by session manager.
+// Pi goes on preparing it during /reload, and the next instance has to wait too.
+const promptHolds = globalThis[Symbol.for("pi-scheduler.promptHolds")] ??= new WeakMap();
+
+module.exports = { liveAttempts, liveWakeOwners, promptHolds, sentWakes, createRefreshLoop, reconcileSnapshot, refreshSchedulerState, runInBackground, wasReplaced };

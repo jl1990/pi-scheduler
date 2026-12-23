@@ -201,7 +201,12 @@ function localDateMs(year, month, day) {
 }
 
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
-const DATE_WORD = /^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|(?:mon|tues?|wed(?:nes|s)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?|am|pm|t|z|utc|gmt|[ecmp][sd]t)$/;
+const MONTH = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
+const WEEKDAY = "(?:mon|tues?|wed(?:nes|s)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?";
+const DATE_WORD = new RegExp(`^(?:${MONTH}|${WEEKDAY}|am|pm|t|z|utc|gmt|[ecmp][sd]t)$`);
+// A payload that starts with a date, or with a time.
+const LEADING_DATE = new RegExp(`^(?:on )?(?:${WEEKDAY},? )?(?:\\d{4}([-/.])\\d{1,2}\\1\\d{1,2}|\\d{1,2}([-/.])\\d{1,2}\\2\\d{4}|\\d{1,2}([-/])\\d{1,2}\\3\\d{2}|${MONTH}\\.? \\d{1,2}(?:st|nd|rd|th)?|\\d{1,2}(?:st|nd|rd|th)? ${MONTH}\\b)(?![\\d:])`, "i");
+const LEADING_TIME = /^(?:at )?\d{1,2}(?::\d{2}|\s*[ap]m\b)/i;
 
 // Year, month and day as written in a date that Date.parse accepts, or
 // undefined when the text is not only a date.
@@ -216,13 +221,16 @@ function writtenDate(input) {
 		.replace(/\d{1,2}(?::\d{2})+(?:\.\d+)?|\d{1,2}\s*(?=[ap]m)/g, " ");
 	let written;
 	const month = MONTHS.findIndex((name) => words.some((word) => word.startsWith(name))) + 1;
+	const yearMonth = /(?<!\d)(\d{4})-(\d{1,2})(?![-/.\d])/.exec(date);
 	if (month) {
 		const numbers = date.match(/\d+/g) ?? [];
+		// Date.parse reads "2027-12-25 May" as May 12, and "Dec 25 2027 March" as March 25.
+		const months = words.filter((word) => MONTHS.includes(word.slice(0, 3)));
+		if (numbers.length > 2 || yearMonth || months.length > 1) return undefined;
 		written = [numbers.find((number) => number.length === 4) ?? numbers[1], month, numbers.find((number) => number.length < 3) ?? 1];
 	} else {
 		const yearFirst = /(?<!\d)(\d{4})([-/.]|,? )(\d{1,2})\2(\d{1,2})(?!\d)/.exec(date);
 		const yearLast = /(?<!\d)(\d{1,2})([-/.]|,? )(\d{1,2})\2(\d{4}|(?<=[-/.])\d{2})(?!\d)/.exec(date);
-		const yearMonth = /(?<!\d)(\d{4})-(\d{1,2})(?![-/.\d])/.exec(date);
 		if (yearFirst) written = [yearFirst[1], yearFirst[3], yearFirst[4]];
 		else if (yearLast) written = [yearLast[4], yearLast[1], yearLast[3]];
 		else if (yearMonth) written = [yearMonth[1], yearMonth[2], 1];
@@ -457,10 +465,16 @@ function splitScheduleCommand(args, nowValue = new Date()) {
 		}
 	}
 	if (bestMatch) {
-		// "10:00 25/12/2027 pay rent" would otherwise fire at the next 10:00.
-		const [date] = /^(?:\d{4}([-/.])\d{1,2}\1\d{1,2}|\d{1,2}([-/.])\d{1,2}\2\d{4})(?!\d)/.exec(bestMatch.payload) ?? [];
-		if (date && type === "once" && parseWhen(bestMatch.schedule, nowValue).kind === "clock") {
+		const kind = type === "once" && parseWhen(bestMatch.schedule, nowValue).kind;
+		// "10:00 Dec 25 pay rent" would otherwise fire at the next 10:00.
+		const [date] = LEADING_DATE.exec(bestMatch.payload) ?? [];
+		if (kind === "clock" && date) {
 			throw new Error(`The time "${bestMatch.schedule}" is followed by the date ${date}; put '::' before the payload, and use YYYY-MM-DD for a date`);
+		}
+		// "2027-12-25 at 10:00 pay rent" would otherwise fire at midnight.
+		const [time] = LEADING_TIME.exec(bestMatch.payload) ?? [];
+		if (kind === "absolute" && time && !/:\d|\d\s*[ap]m\b/i.test(bestMatch.schedule)) {
+			throw new Error(`The date "${bestMatch.schedule}" is followed by the time ${time}; put '::' before the payload, and write the time as in YYYY-MM-DD HH:MM`);
 		}
 		return bestMatch;
 	}
@@ -605,6 +619,11 @@ function normalizeTask(task, nowValue = new Date()) {
 			migrated.lastStatus = "error";
 			migrated.lastError = `Invalid persisted maxRuns: ${error.message}`;
 			delete migrated.nextRun;
+		}
+		// 0.11.1 could enable a task again without a higher limit.
+		if (migrated.enabled && status === "pending" && migrated.runCount >= migrated.maxRuns) {
+			migrated.enabled = false;
+			migrated.status = task.lastStatus === "error" ? "failed" : "fired";
 		}
 	}
 	if (typeof task.scopeCwd !== "string") delete migrated.scopeCwd;

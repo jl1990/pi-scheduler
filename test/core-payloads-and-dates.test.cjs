@@ -180,3 +180,33 @@ test("a time followed by a date it does not include needs a separator", () => {
 	assert.equal(core.splitScheduleCommand("tomorrow 10.0.0.1 ping", NOW).payload, "10.0.0.1 ping");
 	assert.equal(core.splitScheduleCommand("every 5m 2027-12-25 report", NOW).payload, "2027-12-25 report");
 });
+
+test("a month name in the payload does not change a date written in numbers", () => {
+	for (const [input, schedule, payload] of [
+		["prompt 2027-12-25 10:00 May I call you", "2027-12-25 10:00", "May I call you"],
+		["2027-12-25 10:00 March on", "2027-12-25 10:00", "March on"],
+		["2027-12-25 May be late", "2027-12-25", "May be late"],
+		["2027-12 May I go", "2027-12", "May I go"],
+		["12/25/2027 dec report", "12/25/2027", "dec report"],
+		["Dec 25 2027 5 dogs", "Dec 25 2027", "5 dogs"],
+		["2027-03-01 March report", "2027-03-01", "March report"],
+		["Dec 25 2027 March plan", "Dec 25 2027", "March plan"],
+		["Dec 25 2027 10:00 5 dogs", "Dec 25 2027 10:00", "5 dogs"],
+	]) {
+		const parsed = core.splitScheduleCommand(input, NOW);
+		assert.deepEqual([parsed.schedule, parsed.payload], [schedule, payload], input);
+	}
+	for (const text of ["2027 12 May", "2027-12-May", "12-May-2027", "May 12, 2027 10:00"]) assert.equal(new Date(core.parseWhen(text, NOW).dueAtMs).getDate(), 12, text);
+});
+
+test("a time and a date that do not form one schedule need a separator", () => {
+	for (const text of ["10:00 Feb 30 2027 pay rent", "10:00 30 Feb 2027 pay rent", "10:00 Dec 25 pay rent", "9am 25 december pay rent", "tomorrow Dec 25 2027 pay rent", "10:00 Dec 25, 2020 pay rent", "10:00 on 2027-12-25 pay rent", "10:00 on Dec 25 pay rent", "9am 25/12/27 pay rent", "9am Saturday Dec 25 2027 pay rent", "9am Sat, 2027-12-25 pay rent", "10:00 25th December 2027 pay rent", "10:00 Dec 25th pay rent"]) {
+		assert.throws(() => core.splitScheduleCommand(text, NOW), /is followed by the date .*; put '::' before the payload/, text);
+	}
+	for (const text of ["2027-12-25 at 10:00 pay rent", "Dec 25 2027 at 9am pay rent", "2027-12-25 10am pay rent"]) {
+		assert.throws(() => core.splitScheduleCommand(text, NOW), /is followed by the time (?:at )?\d.*; put '::' before the payload/, text);
+	}
+	for (const [text, payload] of [["10:00 may I call", "may I call"], ["10:00 march to the office", "march to the office"], ["2027-12-25 at 5 Main Street", "at 5 Main Street"], ["2027-12-25 10:00 at 11:00 leave", "at 11:00 leave"], ["10:00 decide 5 things", "decide 5 things"], ["10:00 10.0.10.1 ping", "10.0.10.1 ping"], ["10:00 on call", "on call"], ["10:00 Monday meeting", "Monday meeting"]]) {
+		assert.equal(core.splitScheduleCommand(text, NOW).payload, payload);
+	}
+});

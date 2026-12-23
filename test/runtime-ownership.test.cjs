@@ -399,3 +399,72 @@ for (const when of ["still waits for the lock", "failed"]) {
 		assert.deepEqual(history(await shared.read()), [["success", "delivered"]]);
 	});
 }
+
+test("a restored state file does not run a command again while an earlier instance still runs it", async (t) => {
+	const shared = await sharedState(t, { revision: 40, tasks: [makeTask({ ...SHELL, scope: "global" })] });
+	const backup = { ...await shared.read(), revision: 3 };
+	const gates = [];
+	const exec = () => { const gate = deferred(); gates.push(gate); return gate.promise; };
+	const first = await shared.open({ exec });
+	await first.start();
+	await until(() => gates.length === 1, "command started");
+	await first.stop("reload");
+	await shared.write(backup);
+	const second = await shared.open({ exec });
+	await second.start("reload");
+	await sleep(50);
+	await second.refresh();
+	await sleep(50);
+	assert.equal(gates.length, 1, "not run twice at the same time");
+	assert.ok((await shared.read()).revision <= 6, "it does not write in a loop while it waits");
+	gates[0].resolve({ code: 0, stdout: "", stderr: "" });
+	await first.settle();
+	await second.refresh();
+	await until(() => gates.length === 2, "the restored task runs afterwards");
+	gates[1].resolve({ code: 0, stdout: "", stderr: "" });
+	await until(async () => (await shared.read()).tasks[0].status === "fired", "finished");
+});
+
+test("a command does not keep the same task of another state file from running", async (t) => {
+	const tasks = [makeTask(SHELL)];
+	const { run, first } = await startCommand(await sharedState(t, { tasks }));
+	const other = await startCommand(await sharedState(t, { tasks }));
+	for (const command of [run, other.run]) command.finish();
+	await first.settle();
+	await other.first.settle();
+});
+
+test("a refresh does not announce a catch-up for a cron task that an earlier instance still runs", async (t) => {
+	const shared = await sharedState(t, { revision: 40, tasks: [makeTask({ ...SHELL, type: "cron", schedule: "0 0 * * * *", due: -2 * 60 * 60_000 })] });
+	const backup = { ...await shared.read(), revision: 3 };
+	const { run, first } = await startCommand(shared);
+	await first.stop("reload");
+	await shared.write(backup);
+	const second = await shared.open({ exec: async () => assert.fail("run twice") });
+	const notices = [];
+	second.context.hasUI = true;
+	second.context.ui = { setWidget() {}, notify: (text) => notices.push(text) };
+	await second.start("reload");
+	await second.refresh();
+	await sleep(20);
+	assert.deepEqual(notices.filter((text) => text.startsWith("Catching up")), []);
+	await second.stop();
+	run.finish();
+	await first.settle();
+});
+
+for (const listed of [true, false]) test(`after a restore and a /reload, a command that the file ${listed ? "still lists can be cancelled" : "no longer lists is left to finish"}`, async (t) => {
+	const shared = await sharedState(t, { revision: 40, tasks: [makeTask({ ...SHELL, scope: "global" })] });
+	const { run, first } = await startCommand(shared);
+	const state = await shared.read();
+	// Restored just before /reload, so no refresh of the first instance sees it.
+	await shared.write({ ...state, revision: state.revision - 3, ...(listed ? {} : { tasks: [] }) });
+	await first.stop("reload");
+	const second = await shared.open();
+	await second.start("reload");
+	if (listed) await second.call("cancel_scheduled_task", { id: state.tasks[0].id });
+	else for (let n = 0; n < 5; n++) await second.call("schedule_task", { action: "notify", message: "x", schedule: "1h" });
+	assert.equal(run.stopped, listed);
+	run.finish();
+	await first.settle();
+});
