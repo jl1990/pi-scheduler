@@ -213,3 +213,27 @@ test("a time and a date that do not form one schedule need a separator", () => {
 		assert.equal(core.splitScheduleCommand(text, NOW).payload, payload);
 	}
 });
+
+test("'::' without spaces after a time that cannot be read is an error, not a shorter time", () => {
+	for (const text of ["prompt tomorrow 9.30am::standup", "in 2h sharp::call", "tomorrow noon::lunch", "tomorrow at noon::lunch", "tomorrow 9.30 am::standup", "Dec 25 2027 noon::open presents", "every 5m sharp::call", "tomorrow in the morning::standup", "in 2h and a half::standup", "prompt tomorrow 5 p.m. standup::notes", "10:00 Friday standup::x"]) {
+		assert.throws(() => core.splitScheduleCommand(text, NOW), /Could not parse|Invalid|must/, text);
+	}
+	for (const [text, payload] of [["shell 5m cargo test foo::bar", "cargo test foo::bar"], ["shell tomorrow 9am cargo test noon::bar", "cargo test noon::bar"], ["shell every 5m echo 9am::x", "echo 9am::x"]]) {
+		assert.equal(core.splitScheduleCommand(text, NOW).payload, payload);
+	}
+});
+
+test("a day that does not exist is not cut to a shorter date", () => {
+	for (const text of ["2027 Feb 29 pay rent", "2027 February 30 pay rent", "2027, April 31 pay rent", "2027 04 31 pay rent", "2027 2 29 pay rent", "on 2027 Feb 30 pay rent", "10:00 2027 Feb 30 pay rent", "Feb 2027 30 pay rent"]) {
+		assert.throws(() => core.splitScheduleCommand(text, NOW), /is not a day that exists; .*YYYY-MM-DD/, text);
+	}
+	for (const [text, schedule] of [["2027 Feb 28 pay rent", "2027 Feb 28"], ["2027 04 30 pay rent", "2027 04 30"], ["Feb 2027 pay rent", "Feb 2027"], ["2027-12-25 10:00 30 people", "2027-12-25 10:00"], ["Dec 25 2027 30 people", "Dec 25 2027"], ["Feb 2027 PM review", "Feb 2027"], ["April 2027 am standup", "April 2027"], ["2027 Feb #30 ticket", "2027 Feb"], ["Feb 2027 30% discount", "Feb 2027"], ["12/25/2027 2 30 minute break", "12/25/2027"]]) {
+		assert.equal(core.splitScheduleCommand(text, NOW).schedule, schedule);
+	}
+});
+
+test("the history shows why Pi refused a wake", () => {
+	const task = core.createScheduledTask({ action: "shell", command: "check", type: "interval", schedule: "5m" }, NOW);
+	task.history = [{ attemptId: "a", completedAt: NOW.toISOString(), durationMs: 1, outcome: { status: "success", exitCode: 0 }, wakeDisposition: "failed", wakeError: "Pi refused:\n boom" }];
+	assert.match(core.formatTaskList([task], NOW, { includeHistory: true }), /wake=failed \(Pi refused: boom\)$/m);
+});

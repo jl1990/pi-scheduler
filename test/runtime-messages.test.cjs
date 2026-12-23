@@ -5,7 +5,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { until } = require("./helpers/runtime-harness.cjs");
-const { ROOT, makeTask, sharedState } = require("./helpers/shared-state.cjs");
+const { DEAD_PID, ROOT, SESSION, makeTask, sharedState } = require("./helpers/shared-state.cjs");
 
 const theme = { fg: (color, text) => `<${color}>${text}`, bold: (text) => text };
 // Anything a terminal could act on, other than newline and tab.
@@ -162,4 +162,32 @@ test("unterminated control sequences in long output do not block Pi", async (t) 
 	const expanded = render("x", { task: { command: "\x9b2Jls\x7f" } }, { expanded: true });
 	assert.match(expanded, /"command": "ls"/);
 	assert.doesNotMatch(expanded, /[\x7f-\x9f]/);
+});
+
+test("updating a finished task names all that it needs to run again", async (t) => {
+	const past = new Date(Date.now() - 60_000).toISOString();
+	for (const [kind, changes, needs, updates] of [
+		["a past date", { schedule: past }, "set a new schedule", { schedule: "2h" }],
+		["no runs left", { type: "interval", schedule: "5m", maxRuns: 1, runCount: 1 }, "raise maxRuns", { maxRuns: 2 }],
+		["no occurrence left", { type: "cron", schedule: "0 0 9 1 1 * 2025", status: "failed" }, "set a new schedule", { schedule: "0 9 * * *" }],
+		["expired", { type: "interval", schedule: "5m", expiresAt: past }, "renew expiresIn", { expiresIn: "1d" }],
+		["both", { schedule: past, maxRuns: 1, runCount: 1 }, "set a new schedule, raise maxRuns", { schedule: "2h", maxRuns: 2 }],
+	]) {
+		const task = Object.assign(makeTask({ due: -1000 }), { status: "fired", enabled: false, ...changes });
+		const h = await (await sharedState(t, { tasks: [task] })).open();
+		await h.start();
+		const update = async (values) => (await h.call("manage_scheduled_task", { action: "update", id: task.id, ...values })).content[0].text;
+		assert.equal(await update({ message: "new" }),
+			`update scheduled task ${task.id}. The task is finished (${task.status}) and will not run; ${needs} and pass enabled: true to run it again.`, kind);
+		assert.equal(await update({ ...updates, enabled: true }), `update scheduled task ${task.id}`, kind);
+	}
+});
+
+test("a wake that 0.11.1 saved with control codes reaches the agent without them", async (t) => {
+	const wake = { action: "shell", attemptId: "a", taskId: "t", sessionFile: SESSION, pid: DEAD_PID, createdAt: new Date().toISOString(), content: "\x1b[31mred\x1b]0;title\x07" };
+	const shared = await sharedState(t, { pendingWakes: [wake] });
+	const h = await shared.open();
+	await h.start();
+	await until(() => h.turns().length === 1, "the wake is sent");
+	assert.deepEqual(h.turns(), ["red"]);
 });

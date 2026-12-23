@@ -213,6 +213,10 @@ const NUMERIC_DATE = "\\d{4}([-/.])\\d{1,2}\\1\\d{1,2}|\\d{1,2}([-/.])\\d{1,2}\\
 const LEADING_DATE = new RegExp(`^(?:on )?(?:${WEEKDAY},? )?(?:the )?(?:(?:${NUMERIC_DATE}|${MONTH_DAY})(?![\\d:])|${DAY_MONTH})`, "i");
 const LEADING_TIME = /^(?:at )?\d{1,2}(?::\d{2}|\s*[ap]m\b)/i;
 
+// What a payload starts with when "9.30am::standup" or "at noon::lunch" was meant
+// as a time that cannot be read, not as part of a command like "cargo test foo::bar".
+const UNREAD_TIME = new RegExp(`^(?:\\S*::|\\d|[ap]\\.m\\b|(?:${WEEKDAY}|at|on|in|by|around|about|until|next|this|and|a|half|noon|midday|midnight|morning|afternoon|evening|night|tonight|sharp|am|pm)\\b)`, "i");
+
 // Year, month and day as written in a date that Date.parse accepts, or
 // undefined when the text is not only a date.
 function writtenDate(input) {
@@ -428,6 +432,7 @@ function splitScheduleCommand(args, nowValue = new Date()) {
 		return { action, type, schedule, whenText: schedule };
 	};
 
+	let separatorError;
 	const separatorIndex = text.indexOf("::");
 	if (separatorIndex >= 0) {
 		const left = trimText(text.slice(0, separatorIndex));
@@ -438,6 +443,7 @@ function splitScheduleCommand(args, nowValue = new Date()) {
 		} catch (error) {
 			// "cargo test foo::bar" is payload, not a separator.
 			if (!/\S::\S/.test(text.slice(separatorIndex - 1, separatorIndex + 3))) throw error;
+			separatorError = error;
 		}
 	}
 
@@ -471,11 +477,23 @@ function splitScheduleCommand(args, nowValue = new Date()) {
 	}
 	if (bestMatch) {
 		const start = compactSpaces(bestMatch.payload);
+		if (separatorError && UNREAD_TIME.test(start)) throw separatorError;
 		const kind = type === "once" && parseWhen(bestMatch.schedule, nowValue).kind;
 		// "10:00 Dec 25 pay rent" would otherwise fire at the next 10:00.
 		const [date] = LEADING_DATE.exec(start) ?? [];
 		if (kind === "clock" && date) {
 			throw new Error(`The time "${bestMatch.schedule}" is followed by the date ${date}; put '::' before the payload, and use YYYY-MM-DD for a date`);
+		}
+		// "2027 Feb 30 pay rent" would otherwise fire on February 1.
+		const words = start.split(" ");
+		const complete = /\d([-/.])\d{1,2}\1\d/.test(bestMatch.schedule);
+		for (const more of kind === "absolute" && !complete ? [words.slice(0, 1), words.slice(0, 2)] : []) {
+			if (!/^\d+$/.test(more.at(-1))) continue;
+			const day = [bestMatch.schedule.replace(/^(?:on|at) /i, ""), ...more].join(" ");
+			const written = writtenDate(day);
+			if (written && Number.isNaN(localDateMs(...written))) {
+				throw new Error(`"${day}" is not a day that exists; put '::' before the payload, and use YYYY-MM-DD for a date`);
+			}
 		}
 		// "2027-12-25 at 10:00 pay rent" would otherwise fire at midnight.
 		const [time] = LEADING_TIME.exec(start) ?? [];
@@ -882,6 +900,19 @@ function refuseSpentMaxRuns(task, maxRuns) {
 	if (maxRuns !== undefined && task.runCount >= maxRuns) {
 		throw new Error(`Scheduled task ${task.id} already ran ${task.runCount} of ${maxRuns} times; raise maxRuns to run it again`);
 	}
+}
+
+// What an update has to pass before a finished task can run again.
+function stepsToEnable(task, nowValue = new Date()) {
+	const steps = [];
+	try {
+		validateTaskSchedule(task.type, task.schedule, nowValue);
+	} catch {
+		steps.push("set a new schedule");
+	}
+	if (task.maxRuns !== undefined && task.runCount >= task.maxRuns) steps.push("raise maxRuns");
+	if (!canClaimTask(task, nowValue)) steps.push("renew expiresIn");
+	return [steps.join(", "), "pass enabled: true"].filter(Boolean).join(" and ");
 }
 
 function enableScheduledTask(tasks, idOrPrefix, nowValue = new Date()) {
@@ -1388,7 +1419,7 @@ function formatTaskList(tasks, nowValue = new Date(), options = {}) {
 			for (const run of task.history) {
 				const exit = Number.isSafeInteger(run.outcome?.exitCode) ? ` exit=${run.outcome.exitCode}` : "";
 				const killed = run.outcome?.killed === true ? " killed" : "";
-				lines.push(`  · ${run.attemptId} ${run.outcome?.status ?? "unknown"}${exit}${killed} ${run.completedAt} (${run.durationMs}ms)${run.wakeDisposition ? ` wake=${run.wakeDisposition}` : ""}`);
+				lines.push(`  · ${run.attemptId} ${run.outcome?.status ?? "unknown"}${exit}${killed} ${run.completedAt} (${run.durationMs}ms)${run.wakeDisposition ? ` wake=${run.wakeDisposition}` : ""}${run.wakeError ? ` (${compactSpaces(run.wakeError)})` : ""}`);
 			}
 		}
 	}
@@ -1397,6 +1428,7 @@ function formatTaskList(tasks, nowValue = new Date(), options = {}) {
 
 module.exports = {
 	findTask,
+	stepsToEnable,
 	VALID_ACTIONS,
 	VALID_TYPES,
 	VALID_STATUSES,

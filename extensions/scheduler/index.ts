@@ -883,7 +883,10 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			if (!keepUnsentWakes) await transactTasks((current, wakes) => discardWakes(current, wakes, claimed));
 			return;
 		}
-		for (const wake of claimed) enqueueHeldWake(wake, ctx, generation);
+		for (const wake of claimed) {
+			// 0.11.1 saved command output with its control codes.
+			enqueueHeldWake(wake.action === "shell" ? { ...wake, content: plainText(wake.content) } : wake, ctx, generation);
+		}
 	}
 
 	function enqueueHeldWake(wake: PendingWake, ctx: ExtensionContext, generation: number): void {
@@ -1881,7 +1884,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			if (params.action === "remove") clearHandle(task.id);
 			rescheduleAll();
 			const finished = params.action === "update" && ["fired", "failed", "cancelled"].includes(task.status)
-				? `. The task is finished (${task.status}) and will not run; pass enabled: true to run it again.`
+				? `. The task is finished (${task.status}) and will not run; ${core.stepsToEnable(task)} to run it again.`
 				: "";
 			const silentPrompt = params.action === "update" && task.wakeOn === "never"
 				&& (params.followUpPrompt || params.successPrompt || params.failurePrompt)
