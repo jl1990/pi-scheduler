@@ -328,24 +328,29 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			// process ended the attempt, which leaves it in the history, or turned off a
 			// restored task. Otherwise the state is from before the claim, or was
 			// restored from a backup, and the command is left to finish.
+			// One that still waits to claim its task checks that itself.
 			const ended = task
-				? task.history?.some((run) => run.attemptId === attemptId) || task.status === "cancelled" || (task.status === "pending" && !task.enabled)
+				? task.history?.some((run) => run.attemptId === attemptId)
+					|| (attempt.claim && (task.status === "cancelled" || (task.status === "pending" && !task.enabled)))
 				: revision > (attempt.listedAt ?? Infinity);
-			if (ended || attempt.claim?.runOwner.stopRequested) attempt.controller.abort();
+			if (ended) attempt.controller.abort();
 			else attempt.listedAt = undefined;
 		}
 	}
 
-	// Revisions and dates only grow, so a state with an older one was restored. The
-	// date also tells a backup of a file that was deleted since, and the revision one
-	// that another Pi has already saved again. After a missing file, or in a process
-	// that starts, there is none to compare, but the store can tell by the file.
+	// Revisions only grow, so a state with an older one was restored. A file that was
+	// deleted starts again at the first revision. Up to the highest one from before
+	// that, a backup is told by its date. Later the date does not count, because
+	// another computer that saves here can have another clock. After a missing file,
+	// or in a process that starts, the store can tell by the file.
 	function noticeRestore({ revision, identity, savedAt, restoredAt }: SeenState): void {
 		const seen = coordination.seenStates.get(STATE_FILE);
-		const older = seen?.identity ? revision <= seen.revision || savedAt! < seen.savedAt : Date.now() - restoredAt! < RESTORED_HOLD_MS;
+		const backdated = revision <= seen?.highest && savedAt! < seen.savedAt;
+		const older = seen?.identity ? revision <= seen.revision || backdated : Date.now() - restoredAt! < RESTORED_HOLD_MS;
 		const restored = older && identity && identity !== seen?.identity;
 		const holdUntil = restored ? performance.now() + RESTORED_HOLD_MS : seen?.holdUntil ?? 0;
-		coordination.seenStates.set(STATE_FILE, { revision, identity, savedAt, holdUntil });
+		const highest = backdated ? revision : Math.max(revision, seen?.highest ?? 0);
+		coordination.seenStates.set(STATE_FILE, { revision, highest, identity, savedAt, holdUntil });
 	}
 
 	// Another process may be running a command that a restored state lists as pending.
@@ -537,11 +542,12 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 
 	// The tasks of commands that this process runs and the state does not list,
 	// such as after a restore. One can see and stop them, but not change them.
+	// Copies, so that a stop that cannot be saved does not reach the claim.
 	function unlistedTasks(current: ScheduledTask[], ctx: ExtensionContext): ScheduledTask[] {
 		return [...coordination.liveAttempts.values()]
 			.filter(({ stateFile, claim, controller }) => stateFile === STATE_FILE && claim && !controller.signal.aborted
 				&& taskBelongsToSession(claim, ctx) && !current.some((task) => task.id === claim.id))
-			.map(({ claim }) => claim);
+			.map(({ claim }) => ({ ...claim, runOwner: { ...claim.runOwner } }));
 	}
 
 	function visibleTasks(ctx: ExtensionContext): ScheduledTask[] {
@@ -1532,19 +1538,20 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	async function mutateVisibleTask(
 		ctx: ExtensionContext,
 		id: string,
-		mutator: (visible: ScheduledTask[], unlisted: ScheduledTask[]) => ScheduledTask,
+		mutator: (visible: ScheduledTask[], unlisted: ScheduledTask[], current: ScheduledTask[]) => ScheduledTask,
 	): Promise<ScheduledTask> {
 		const task = await transactTasks((current) => {
 			const visible = current.filter((candidate) => taskBelongsToSession(candidate, ctx));
-			return mutator(visible, unlistedTasks(current, ctx));
+			return mutator(visible, unlistedTasks(current, ctx), current);
 		});
+		// The state does not tell this process to stop a command that it does not list.
+		if (task.runOwner?.stopRequested) coordination.liveAttempts.get(task.runOwner.attemptId)?.controller.abort();
 		rescheduleAll();
 		return task;
 	}
 
-	function removeVisibleTask(current: ScheduledTask[], ctx: ExtensionContext, id: string): ScheduledTask {
-		const unlisted = unlistedTasks(current, ctx);
-		const removed = core.removeScheduledTask([...current.filter((task) => taskBelongsToSession(task, ctx)), ...unlisted], id);
+	function removeVisibleTask(visible: ScheduledTask[], unlisted: ScheduledTask[], current: ScheduledTask[], id: string): ScheduledTask {
+		const removed = core.removeScheduledTask([...visible, ...unlisted], id);
 		return unlisted.includes(removed) ? core.cancelScheduledTask(unlisted, removed.id) : core.removeScheduledTask(current, removed.id);
 	}
 
@@ -1802,9 +1809,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		handler: async (args, ctx) => {
 			const id = args.trim();
 			try {
-				const removed = await transactTasks((current) => removeVisibleTask(current, ctx, id));
+				const removed = await mutateVisibleTask(ctx, id, (...lists) => removeVisibleTask(...lists, id));
 				clearHandle(removed.id);
-				rescheduleAll();
 				ctx.ui.notify(`Removed scheduled task ${removed.id}`, "info");
 			} catch (error: any) {
 				ctx.ui.notify(error?.message ?? String(error), "error");
@@ -2004,15 +2010,14 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			}
 
 			if (!params.id) throw new Error("id is required for this management action");
-			const task = await transactTasks((current) => {
-				const visible = current.filter((candidate) => taskBelongsToSession(candidate, ctx));
+			const task = await mutateVisibleTask(ctx, params.id, (visible, unlisted, current) => {
 				if (params.action === "enable") {
 					return core.enableScheduledTask(visible, params.id, new Date());
 				}
 				if (params.action === "disable") {
 					return core.disableScheduledTask(visible, params.id, new Date());
 				}
-				if (params.action === "remove") return removeVisibleTask(current, ctx, params.id);
+				if (params.action === "remove") return removeVisibleTask(visible, unlisted, current, params.id);
 
 				const updates: Record<string, any> = { ...params };
 				delete updates.action;
@@ -2027,7 +2032,6 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				return core.updateScheduledTask(visible, params.id, updates, new Date());
 			});
 			if (params.action === "remove") clearHandle(task.id);
-			rescheduleAll();
 			const finished = params.action === "update" && ["fired", "failed", "cancelled"].includes(task.status)
 				? `. The task is finished (${task.status}) and will not run; ${core.stepsToEnable(task)} to run it again.`
 				: "";

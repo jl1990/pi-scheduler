@@ -512,8 +512,10 @@ const overduePrompt = { action: "prompt", prompt: "overdue", schedule: "* * * * 
 const overdueShell = { action: "shell", command: "check", schedule: "0 0 * * *", due: -25 * 3_600_000 };
 
 test("a missed cron prompt that has to wait does not delay the other missed cron tasks", async (t) => {
+	// The tick of a full minute would run the prompt first.
+	const missedPrompt = { ...overduePrompt, schedule: "0 0 1 1 *" };
 	for (const [max, commands] of [["5", 1], ["1", 0]]) await t.test(`catch up ${max}`, async (t) => {
-		const shared = await sharedState(t, { tasks: [cron(overduePrompt), cron(overdueShell)] });
+		const shared = await sharedState(t, { tasks: [cron(missedPrompt), cron(overdueShell)] });
 		const limit = limitTimer();
 		const ran = [];
 		const notes = [];

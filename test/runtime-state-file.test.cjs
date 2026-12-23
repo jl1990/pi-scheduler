@@ -377,22 +377,23 @@ test("a backup that replaces a new state file also counts as restored", async (t
 	await assertRunsAfterwards(x, x.h);
 });
 
-test("what another Pi saves does not make commands wait, whatever the clock of the disk says", async (t) => {
-	const time = monotonic();
-	const runs = [];
-	const saved = (ago) => new Date(Date.now() - ago).toISOString();
-	const command = (due) => makeTask({ action: "shell", command: "slow", scope: "global", due });
-	const shared = await sharedState(t);
-	const h = await shared.open({ exec: async () => { runs.push("slow"); return { code: 0, stdout: "", stderr: "" }; }, sandbox: { performance: time.performance } });
-	await h.start();
-	await shared.write({ revision: 50, updatedAt: saved(60_000) });
-	await h.refresh();
-	time.offset += 11_000;
-	// On a disk whose clock is ahead every state looks as if it got there late.
-	await shared.write({ revision: 51, updatedAt: saved(50_000), tasks: [command(-1000)] });
-	await h.refresh();
-	await until(() => runs.length > 0, "run");
-});
+// The clocks of the disk, and of another computer that saves there, can differ.
+for (const [when, first] of [["is saved", { revision: 101, ago: 0 }], ["was restored", { revision: 50, ago: 60_000 }]]) {
+	test(`commands do not wait because of the date of what others save after a state ${when}`, async (t) => {
+		const time = monotonic();
+		const runs = [];
+		const shared = await sharedState(t, { revision: 99 });
+		const save = (revision, ago, tasks) => shared.write({ revision, updatedAt: new Date(Date.now() - ago).toISOString(), tasks });
+		const h = await shared.open({ exec: async () => { runs.push("slow"); return { code: 0, stdout: "", stderr: "" }; }, sandbox: { performance: time.performance } });
+		await h.start();
+		await save(first.revision, first.ago);
+		await h.refresh();
+		time.offset += 11_000;
+		await save(first.revision + 1, first.ago + 8_000, [makeTask({ action: "shell", command: "slow", scope: "global", due: -1000 })]);
+		await h.refresh();
+		await until(() => runs.length > 0, "run");
+	});
+}
 
 test("the first state file that another Pi writes does not make commands wait", async (t) => {
 	const runs = [];
@@ -433,6 +434,24 @@ test("a missed cron command is not lost if its catch-up window closes while it w
 	await until(() => x.runs.length === 2, "both run after the wait");
 	await x.h.settle();
 	assert.deepEqual(x.runs, ["newer", "older"]);
+});
+
+for (const [how, off, on] of [
+	["disabled", ({ h }, id) => h.call("manage_scheduled_task", { action: "disable", id }), ({ h }, id) => h.call("manage_scheduled_task", { action: "enable", id })],
+	["cancelled", ({ h }, id) => h.call("cancel_scheduled_task", { id }), ({ h }, id) => h.call("manage_scheduled_task", { action: "enable", id })],
+	["disabled in a first backup", ({ shared, task }) => shared.write({ revision: 30, tasks: [{ ...task, enabled: false }] }), ({ shared, task }) => shared.write({ revision: 29, tasks: [task] })],
+]) test(`a command that is ${how} and enabled again while it waits still runs`, async (t) => {
+	const task = makeTask({ action: "shell", command: "slow", schedule: "3s", scope: "global", due: -1000 });
+	const x = await restoredCommands(t, [task]);
+	await off({ ...x, task }, task.id);
+	await x.h.refresh();
+	await on({ ...x, task }, task.id);
+	await x.h.refresh();
+	x.time.offset += 11_000;
+	await x.h.refresh();
+	await until(() => x.runs.length > 0, "run");
+	await x.h.settle();
+	assert.equal((await x.shared.read()).tasks[0].status, "fired");
 });
 
 test("a restored command whose deadline passes while it waits does not run", async (t) => {

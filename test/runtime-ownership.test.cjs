@@ -527,9 +527,9 @@ test("another Pi can stop a command through a restored task that was claimed aga
 });
 
 // Starts a command and restores a state without its task. The id is its task's.
-async function startAndLoseTask(t, input) {
+async function startAndLoseTask(t, input, options) {
 	const shared = await sharedState(t, { revision: 40, tasks: [makeTask({ ...SHELL, name: "lost", scope: "global", ...input })] });
-	const { run, first } = await startCommand(shared);
+	const { run, first } = await startCommand(shared, options);
 	const { tasks: [{ id }] } = await shared.read();
 	await shared.write({ revision: 5, tasks: [makeTask({ message: "restored" })] });
 	await first.refresh();
@@ -566,6 +566,20 @@ for (const [name, stop] of Object.entries({
 	assert.deepEqual((await shared.read()).tasks, before.tasks);
 	assert.equal(first.turns().length, 0);
 });
+
+for (const [name, params] of [["cancel_scheduled_task", {}], ["manage_scheduled_task", { action: "remove" }]]) {
+	test(`${name} does not stop a command whose task the state no longer lists if it cannot be saved`, async (t) => {
+		const hooks = {};
+		const { run, first, id } = await startAndLoseTask(t, {}, { hooks });
+		hooks.mutated = () => { throw new Error("disk full"); };
+		await assert.rejects(first.call(name, { ...params, id }), /disk full/);
+		delete hooks.mutated;
+		await first.refresh();
+		assert.equal(run.stopped, false);
+		await first.call(name, { ...params, id });
+		assert.equal(run.stopped, true);
+	});
+}
 
 test("only a running command of this session can be stopped without its task", async (t) => {
 	const { run, first, id } = await startAndLoseTask(t, { scope: "session" });
