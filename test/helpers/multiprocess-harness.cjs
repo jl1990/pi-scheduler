@@ -8,7 +8,8 @@ const { randomUUID } = require("node:crypto");
 
 async function createMultiprocessHarness(root) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-scheduler-multiprocess-"));
-  const stateFile = path.join(dir, "tasks.json");
+  const stateFile = path.join(dir, "state", "tasks.json");
+  await fs.mkdir(path.dirname(stateFile));
   const sessionFile = path.join(dir, "session.jsonl");
   const workerFile = path.join(root, "test/helpers/multiprocess-worker.cjs");
   const children = [];

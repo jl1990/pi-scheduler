@@ -9,7 +9,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const core = require("../extensions/scheduler/scheduler-core.cjs");
 const { until } = require("./helpers/runtime-harness.cjs");
-const { DEAD_PID, SESSION, deferred, makeTask, makeRunning, sharedState } = require("./helpers/shared-state.cjs");
+const { DEAD_PID, SESSION, clock, deferred, makeTask, makeRunning, sharedState } = require("./helpers/shared-state.cjs");
 
 const history = (state) => state.tasks[0].history?.map((run) => [run.outcome.status, run.wakeDisposition]);
 const SHELL = { action: "shell", command: "slow", wakeOn: "always", followUpPrompt: "Look at the result.", due: -1000 };
@@ -1134,4 +1134,35 @@ test("an error while a cancelled command is saved is not shown as its failure", 
 	await until(() => failed, "the store failed");
 	await h.settle();
 	assert.deepEqual(notices.filter((notice) => /disk trouble/.test(notice)), []);
+});
+
+test("a shell task that expires during lock acquisition never starts and releases its lock", async (t) => {
+	const task = makeTask({ ...SHELL, expiresIn: "10s" });
+	const shared = await sharedState(t, { tasks: [task] });
+	const runs = [];
+	let ahead = 0;
+	const h = await shared.open({
+		sandbox: { Date: clock(() => ahead) },
+		exec: counted(runs),
+		modules: {
+			"./task-store.cjs": (mod) => ({
+				createTaskStore(options) {
+					const store = mod.createTaskStore(options);
+					return { ...store, async tryLockCommand(id) {
+						const release = await store.tryLockCommand(id);
+						ahead += 12_000;
+						return release;
+					} };
+				},
+			}),
+		},
+	});
+	await h.start();
+	await until(async () => (await shared.read()).tasks[0].status !== "pending", "claim finished");
+	await h.settle();
+	assert.equal((await shared.read()).tasks[0].status, "expired");
+	assert.deepEqual(runs, []);
+	const release = await shared.store.tryLockCommand(task.id);
+	assert.ok(release);
+	await release();
 });

@@ -797,7 +797,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	// occurrence can get lost while Pi runs. The claim keeps one from running twice.
 	async function catchUpOverdueCronTasks(ctx: ExtensionContext, generation: number, minOverdueMs = 0): Promise<void> {
 		const limits = catchUp;
-		if (limits.running) return;
+		if (limits.running || !limits.remaining) return;
 		const now = new Date();
 		const candidates = tasks.filter((task) => taskRunsHere(task, ctx) && !isFiring(task.id)
 			// Cron tasks always have nextRun; dueAt covers state from older releases.
@@ -805,7 +805,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			&& Date.parse(task.nextRun ?? task.dueAt) <= now.getTime() - minOverdueMs);
 		// Select once against the original window and budget. A slow command
 		// can outlast the window while the prompt ahead of it waits for Pi.
-		const selected = core.selectCatchUpCronTasks(candidates, now, { windowHours: limits.windowHours, maxFire: limits.remaining });
+		const eligible = core.selectCatchUpCronTasks(candidates, now, { windowHours: limits.windowHours, maxFire: candidates.length });
+		const selected = eligible.slice(0, limits.remaining);
+		let next = selected.length;
 		const waiting = [];
 		const overdue = [];
 		for (const entry of selected) {
@@ -843,7 +845,11 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 						expectedNextRun: task.nextRun ?? task.dueAt,
 						occurrence: missedAt.toISOString(),
 					});
-					if (claimed) limits.remaining--;
+					// A lock held by another Pi costs no slot. Try the next task in
+					// this batch before its window closes, keeping waiting prompts' slots.
+					if (claimed === COMMAND_BUSY) {
+						if (next < eligible.length) overdue.push(eligible[next++]);
+					} else if (claimed) limits.remaining--;
 				}
 			}
 		} finally {
@@ -1305,7 +1311,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		ctx: ExtensionContext,
 		generation = sessionGeneration,
 		claimOptions?: { expectedNextRun?: string; occurrence?: string },
-	): Promise<boolean> {
+	): Promise<boolean | typeof COMMAND_BUSY> {
 		if (!isSessionActive(ctx, generation) || isFiring(taskId)) return false;
 
 		firing.add(taskId);
@@ -1342,17 +1348,19 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				/* node:coverage ignore next */
 				const dueAt = Date.parse(claimOptions?.occurrence ?? persistedNextRun ?? "");
 				if (!Number.isFinite(dueAt) || dueAt > Date.now()) return undefined;
-				const claimedAt = new Date();
-				if (!core.canClaimTask(candidate, claimedAt)) {
-					core.expireOverdueTasks([candidate], claimedAt);
-					return undefined;
-				}
-				// The file can be replaced while a command runs. Its separate lease
-				// survives a restore and is held through the outcome transaction.
-				// Nothing below may give up the claim, or the lock would stay.
-				if (candidate.action === "shell") {
+				// Lock acquisition can outlast the deadline. Check again at the
+				// actual claim and release before any retry against restored state.
+				let claimedAt = new Date();
+				if (candidate.action === "shell" && core.canClaimTask(candidate, claimedAt)) {
 					releaseCommand = await store.tryLockCommand(taskId);
 					if (!releaseCommand) throw COMMAND_BUSY;
+					claimedAt = new Date();
+				}
+				if (!core.canClaimTask(candidate, claimedAt)) {
+					await releaseCommand?.();
+					releaseCommand = undefined;
+					core.expireOverdueTasks([candidate], claimedAt);
+					return undefined;
 				}
 				if (claimOptions?.occurrence) {
 					candidate.nextRun = claimOptions.occurrence;
@@ -1375,7 +1383,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 					busy = true;
 					// The next refresh catches up a missed cron run again. Any other
 					// task waits here, because a cron timer only looks ahead.
-					if (claimOptions || !isSessionActive(ctx, generation)) return false;
+					if (claimOptions) return COMMAND_BUSY;
+					if (!isSessionActive(ctx, generation)) return false;
 					await nextRecheck();
 					// The lock can disappear in a restore, so its owner needs the time again.
 					deadline = performance.now() + RESTORED_HOLD_MS;

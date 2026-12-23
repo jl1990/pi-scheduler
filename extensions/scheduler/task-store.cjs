@@ -1,7 +1,8 @@
 "use strict";
 
 const { mkdir, readFile, rename, rm, stat, writeFile } = require("node:fs/promises");
-const { dirname } = require("node:path");
+const { tmpdir } = require("node:os");
+const { basename, dirname, join, resolve } = require("node:path");
 const { createHash, randomUUID } = require("node:crypto");
 const { createRequire } = require("node:module");
 const lockfile = require("proper-lockfile");
@@ -190,7 +191,35 @@ function createTaskStore(options) {
 	// Never wait for it under the state lock. Keep the heartbeat observation
 	// across refreshes so a dead owner's lock eventually becomes reclaimable.
 	async function tryLockCommand(id) {
-		const file = stateFile + ".run-" + identityOf(id);
+		// A fresh peer can start before the first heartbeat notices a folder
+		// swap. Take a guard outside that folder first. Keep the original
+		// lock for peers using older versions or a different mount path.
+		const path = resolve(stateFile);
+		const folder = dirname(path);
+		const key = identityOf(JSON.stringify([basename(folder), basename(path), id]));
+		let guard;
+		try {
+			guard = await tryLock(id, join(dirname(folder), ".pi-scheduler-run-" + key));
+		} catch (error) {
+			if (!["EACCES", "EPERM", "EROFS"].includes(error.code)) throw error;
+			guard = await tryLock(id, join(tmpdir(), ".pi-scheduler-run-" + identityOf(JSON.stringify([path, id]))));
+		}
+		if (!guard) return undefined;
+		let release;
+		try {
+			release = await tryLock(id, stateFile + ".run-" + identityOf(id));
+		} finally {
+			if (!release) await guard();
+		}
+		if (!release) return undefined;
+		contenders.delete(id);
+		return async () => {
+			await release();
+			await guard();
+		};
+	}
+
+	async function tryLock(id, file) {
 		let release, retaking;
 		let ended = false;
 		const lock = (fs) => lockfile.lock(file, {
@@ -210,15 +239,15 @@ function createTaskStore(options) {
 				setTimeout(() => { retaking = retake(fs); }, RETAKE_LOCK_MS).unref();
 			}
 		};
-		const fs = contenders.get(id) ?? createLockFs(lockfileFs);
+		const last = contenders.get(id);
+		const fs = last?.file === file ? last.fs : createLockFs(lockfileFs);
 		try {
 			release = await lock(fs);
 		} catch (error) {
 			if (error.code !== "ELOCKED") throw error;
-			contenders.set(id, fs);
+			contenders.set(id, { file, fs });
 			return undefined;
 		}
-		contenders.delete(id);
 		return async () => {
 			ended = true;
 			await retaking;

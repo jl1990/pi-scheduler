@@ -542,14 +542,47 @@ test("a missed cron prompt that has to wait does not delay the other missed cron
 	});
 });
 
+function missed(seconds, input) {
+	const at = new Date(Date.now() - seconds * 1000);
+	at.setMilliseconds(0);
+	const schedule = [at.getSeconds(), at.getMinutes(), at.getHours(), "* * *"].join(" ");
+	return cron({ ...input, schedule, due: at.getTime() - Date.now() });
+}
+
+for (const waiting of [false, true]) test(`a busy cron command leaves its catch-up slot free${waiting ? " but keeps the prompt's slot" : ""}`, async (t) => {
+	const busy = missed(60, overdueShell);
+	const tasks = [busy, missed(3593, { ...overdueShell, command: "next" }), missed(3595, overdueShell)];
+	if (waiting) tasks.unshift(missed(30, overduePrompt));
+	const shared = await sharedState(t, { tasks });
+	const release = await shared.store.tryLockCommand(busy.id);
+	const ran = [];
+	let ahead = 0;
+	const h = await shared.open({
+		env: { PI_SCHEDULER_CATCHUP_WINDOW_H: "1", PI_SCHEDULER_CATCHUP_MAX: waiting ? "2" : "1" },
+		sandbox: { Date: clock(() => ahead) },
+		exec: async (_shell, args) => { ran.push(args.at(-1)); return { code: 0, stdout: "", stderr: "" }; },
+	});
+	try {
+		await h.start(waiting ? "startup" : "resume");
+		await h.settle();
+		assert.deepEqual(ran, ["next"], "the next eligible command runs before its window closes");
+		assert.deepEqual(h.turns(), []);
+	} finally {
+		await release();
+	}
+	ahead = 10_000;
+	if (waiting) {
+		await discover(h, "startup");
+		await h.events.agent_start({}, h.context);
+	}
+	await h.refresh();
+	await h.settle();
+	if (waiting) await until(() => h.turns().length === 1, "the prompt kept its place");
+	assert.deepEqual(ran, ["next"], "releasing the lock does not grant another slot");
+});
+
 test("a slow cron command does not cost a waiting prompt its catch-up window", async (t) => {
 	let ahead = 0;
-	const missed = (seconds, input) => {
-		const at = new Date(Date.now() - seconds * 1000);
-		at.setMilliseconds(0);
-		const schedule = [at.getSeconds(), at.getMinutes(), at.getHours(), "* * *"].join(" ");
-		return cron({ ...input, schedule, due: at.getTime() - Date.now() });
-	};
 	const shared = await sharedState(t, { tasks: [
 		missed(3580, overduePrompt), missed(3590, overdueShell), missed(3595, overdueShell),
 	] });

@@ -336,8 +336,10 @@ test("the store reports every state it sees, except a read that a commit of this
 
 // Heartbeats and retries run when the test says so; file operations are real.
 async function commandLock(t) {
-	const dir = await mkdtemp(join(tmpdir(), "pi-scheduler-command-"));
-	t.after(() => rm(dir, { recursive: true, force: true }));
+	const parent = await mkdtemp(join(tmpdir(), "pi-scheduler-command-"));
+	const dir = join(parent, "state");
+	await mkdir(dir);
+	t.after(() => rm(parent, { recursive: true, force: true }));
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const now = performance.now.bind(performance);
 	const time = { ahead: 0 };
@@ -424,13 +426,16 @@ test("a command waits for a lock that someone else changed, and takes it once no
 });
 
 test("a command that ends while its lock is checked or taken again leaves no lock", async (t) => {
-	const { store, locked, settle, pause, lock } = await commandLock(t);
+	const { store, dir, locked, settle, pause, lock } = await commandLock(t);
 	const fs = createRequire(require.resolve("proper-lockfile"))("graceful-fs");
 	// Lets the test act before the file operation goes on.
 	const interrupt = (name) => {
 		const original = fs[name];
 		let proceed;
-		const mock = t.mock.method(fs, name, (...args) => { proceed = () => original(...args); });
+		const mock = t.mock.method(fs, name, (...args) => {
+			if (dirname(args[0]) !== dir) return original(...args);
+			proceed = () => original(...args);
+		});
 		return { reached: () => proceed !== undefined, proceed: () => { mock.mock.restore(); proceed(); } };
 	};
 	for (const operation of ["stat", "mkdir"]) {
@@ -469,4 +474,24 @@ test("a command lock that cannot be removed does not turn the end of the command
 	const release = await store.tryLockCommand("id");
 	await writeFile(join(await lock(), "file"), "");
 	await release();
+});
+
+test("a read-only parent still protects a restored folder through the temporary directory", async (t) => {
+	const { dir, stateFile, store, lock } = await commandLock(t);
+	const fs = createRequire(require.resolve("proper-lockfile"))("graceful-fs");
+	const mkdir = fs.mkdir;
+	let code = "EIO";
+	t.mock.method(fs, "mkdir", (file, callback) => {
+		if (dirname(file) === dirname(dir)) {
+			return callback(Object.assign(new Error(code), { code }));
+		}
+		return mkdir(file, callback);
+	});
+	await assert.rejects(store.tryLockCommand("id"), { code: "EIO" });
+	code = "EROFS";
+	const release = await store.tryLockCommand("id");
+	await rmdir(await lock());
+	assert.equal(await createTaskStore({ stateFile }).tryLockCommand("id"), undefined);
+	await release();
+	await (await store.tryLockCommand("id"))();
 });
