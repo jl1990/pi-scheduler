@@ -1,6 +1,6 @@
 "use strict";
 
-const { mkdir, readFile, rename, rm, writeFile } = require("node:fs/promises");
+const { mkdir, readFile, rename, rm, stat, writeFile } = require("node:fs/promises");
 const { dirname } = require("node:path");
 const { createHash, randomUUID } = require("node:crypto");
 const { createRequire } = require("node:module");
@@ -35,6 +35,10 @@ function createLockFs(base) {
 		}),
 	};
 }
+
+// A file whose contents are older than this when they get there was restored or
+// edited. A transaction takes a few milliseconds to write it.
+const MAX_WRITE_MS = 1_000;
 
 /* node:coverage disable */
 function ignoreCleanupError() {}
@@ -93,6 +97,8 @@ const commits = globalThis[Symbol.for("pi-scheduler.commits")] ??= { count: 0 };
 function createTaskStore(options) {
 	const stateFile = options.stateFile;
 	const sanitize = options.sanitize ?? ((tasks) => tasks);
+	// Can repair the state that a transaction starts from.
+	const prepare = options.prepare ?? (() => {});
 	// Sees each state that is read, and the state before and after each transaction.
 	const observe = options.observe ?? (() => {});
 
@@ -100,6 +106,9 @@ function createTaskStore(options) {
 		try {
 			const raw = await readFile(stateFile, "utf8");
 			const parsed = JSON.parse(raw);
+			// The time of the last write or rename; a copy that keeps the dates of a backup changes it too.
+			const changedAt = (await stat(stateFile)).ctimeMs;
+			const savedAt = Date.parse(parsed.updatedAt);
 			const pendingWakes = Array.isArray(parsed.pendingWakes) ? parsed.pendingWakes.filter(validWake) : [];
 			// Give undated legacy wakes a full retention period. The next transaction saves the date.
 			for (const wake of pendingWakes) wake.createdAt ??= new Date().toISOString();
@@ -108,6 +117,8 @@ function createTaskStore(options) {
 				pendingWakes,
 				revision: Number.isSafeInteger(parsed.revision) && parsed.revision >= 0 ? parsed.revision : 0,
 				identity: identityOf(raw),
+				savedAt,
+				...(changedAt - savedAt > MAX_WRITE_MS && { restoredAt: changedAt }),
 			};
 		} catch (error) {
 			if (error?.code === "ENOENT") return { tasks: [], pendingWakes: [], revision: 0, identity: "" };
@@ -115,9 +126,9 @@ function createTaskStore(options) {
 		}
 	}
 
-	async function writeUnlocked(tasks, pendingWakes, revision, assertLock) {
+	async function writeUnlocked({ tasks, pendingWakes, revision, savedAt }, assertLock) {
 		await mkdir(dirname(stateFile), { recursive: true, mode: 0o700 });
-		const payload = JSON.stringify({ version: 2, revision, updatedAt: new Date().toISOString(), tasks, pendingWakes }, null, 2) + "\n";
+		const payload = JSON.stringify({ version: 2, revision, updatedAt: new Date(savedAt).toISOString(), tasks, pendingWakes }, null, 2) + "\n";
 		const tmp = `${stateFile}.${process.pid}.${randomUUID()}.tmp`;
 		try {
 			assertLock();
@@ -148,12 +159,13 @@ function createTaskStore(options) {
 		return withFileLock(stateFile, async (assertLock) => {
 			const snapshot = await readUnlocked();
 			assertLock();
+			prepare(snapshot.tasks);
 			observe(snapshot);
 			const result = await mutator(snapshot.tasks, snapshot.pendingWakes);
 			assertLock();
-			const revision = snapshot.revision + 1;
-			const identity = await writeUnlocked(snapshot.tasks, snapshot.pendingWakes, revision, assertLock);
-			const committed = { ...snapshot, revision, identity, previousIdentity: snapshot.identity, result };
+			const next = { ...snapshot, revision: snapshot.revision + 1, savedAt: Date.now() };
+			const identity = await writeUnlocked(next, assertLock);
+			const committed = { ...next, identity, previousIdentity: snapshot.identity, result };
 			commits.count++;
 			observe(committed);
 			return committed;

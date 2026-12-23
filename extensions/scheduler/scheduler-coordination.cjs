@@ -26,7 +26,7 @@ async function refreshSchedulerState(options) {
 	const installedBeforeRead = options.installed();
 	const read = await options.store.read();
 	let snapshot = read;
-	if (needsInterruptedRunRecovery(snapshot.tasks, options.isOwnerActive)) {
+	if (needsInterruptedRunRecovery(snapshot.tasks, options.isOwnerActive) || options.mustSave?.(snapshot.tasks)) {
 		const transaction = await options.store.transact((tasks) =>
 			options.recoverInterrupted(tasks, options.now(), { isOwnerActive: options.isOwnerActive }),
 		);
@@ -180,4 +180,9 @@ const promptHolds = globalThis[Symbol.for("pi-scheduler.promptHolds")] ??= new W
 // after that. A /reload in the meantime ends before the launch does.
 const launches = globalThis[Symbol.for("pi-scheduler.launches")] ??= new WeakMap();
 
-module.exports = { ...createProcessTable(), createProcessTable, launches, liveAttempts, liveWakeOwners, promptHolds, sentWakes, createRefreshLoop, reconcileSnapshot, refreshSchedulerState, runInBackground, wasReplaced };
+// The state of each state file that this process saw last, and until when it does
+// not start the commands of a restored one. Kept here so that the next instance
+// also notices a restore just before /reload.
+const seenStates = globalThis[Symbol.for("pi-scheduler.seenStates")] ??= new Map();
+
+module.exports = { ...createProcessTable(), createProcessTable, launches, liveAttempts, liveWakeOwners, promptHolds, seenStates, sentWakes, createRefreshLoop, reconcileSnapshot, refreshSchedulerState, runInBackground, wasReplaced };

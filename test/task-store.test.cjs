@@ -144,7 +144,8 @@ for (const scenario of ["removed", "replaced", "during-read", "during-write"]) {
 					await fs.rmdir(lockDir);
 				}
 				await store.transact(tasks => tasks.push({ id: 'recovered' }));
-				const { identity: _, ...state } = await store.read();
+				const { identity: _, savedAt, ...state } = await store.read();
+				assert.ok(Date.now() - savedAt < 60_000);
 				assert.deepEqual(state, { tasks: [{ id: 'original' }, { id: 'recovered' }], pendingWakes: [], revision: 2 });
 			})().catch(error => { console.error(error); process.exitCode = 1; });
 		`;
@@ -260,7 +261,8 @@ test("the outbox commits with tasks, survives unrelated writes and rejects malfo
 		throw new Error("rollback");
 	}), /rollback/);
 	await store.transact(tasks => tasks.push({ id: "b" }));
-	const { identity: _, ...state } = await store.read();
+	const { identity: _, savedAt, ...state } = await store.read();
+	assert.ok(Date.now() - savedAt < 60_000);
 	assert.deepEqual(state, { tasks: [{ id: "a" }, { id: "b" }], pendingWakes: [wake], revision: 2 });
 });
 

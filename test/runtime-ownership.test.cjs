@@ -416,14 +416,208 @@ test("a restored state file does not run a command again while an earlier instan
 	await sleep(50);
 	await second.refresh();
 	await sleep(50);
-	assert.equal(gates.length, 1, "not run twice at the same time");
 	assert.ok((await shared.read()).revision <= 6, "it does not write in a loop while it waits");
 	gates[0].resolve({ code: 0, stdout: "", stderr: "" });
 	await first.settle();
 	await second.refresh();
-	await until(() => gates.length === 2, "the restored task runs afterwards");
-	gates[1].resolve({ code: 0, stdout: "", stderr: "" });
-	await until(async () => (await shared.read()).tasks[0].status === "fired", "finished");
+	await second.settle();
+	assert.equal(gates.length, 1, "its result counts for the restored task");
+	assert.equal((await shared.read()).tasks[0].status, "fired");
+});
+
+// A restored command waits until its owner could claim it again. Here that is over at once.
+const NO_WAIT = { performance: { now: () => Infinity } };
+
+// Starts a command and restores the state from before its claim, with changes to the task.
+async function startAndRestore(t, input, change = {}, sandbox = {}) {
+	const shared = await sharedState(t, { revision: 40, tasks: [makeTask({ ...SHELL, scope: "global", ...input })] });
+	const backup = await shared.read();
+	const hooks = {};
+	const { run, first } = await startCommand(shared, { hooks, sandbox });
+	const claimed = (await shared.read()).tasks[0];
+	Object.assign(backup.tasks[0], change);
+	const restore = () => shared.write(backup);
+	await restore();
+	return { shared, run, first, claimed, hooks, restore };
+}
+
+for (const type of ["once", "interval"]) test(`a refresh claims a restored ${type} task again for the command that still runs`, async (t) => {
+	const { shared, run, first, claimed } = await startAndRestore(t, { type });
+	await first.refresh();
+	const state = await shared.read();
+	for (const key of ["status", "lastStatus", "runOwner", "runAttemptId", "startedAt"]) assert.deepEqual(state.tasks[0][key], claimed[key], key);
+	await first.refresh();
+	assert.equal((await shared.read()).revision, state.revision, "written once");
+	run.finish();
+	await first.settle();
+	await first.refresh();
+	const [task] = (await shared.read()).tasks;
+	assert.equal(task.status, type === "once" ? "fired" : "pending");
+	assert.equal(task.runCount, 1);
+	assert.deepEqual(history(await shared.read()), [["success", "delivered"]]);
+	assert.equal(first.turns().length, 1);
+});
+
+test("a command that ends before the restore is noticed is recorded in the restored task", async (t) => {
+	const { shared, run, first } = await startAndRestore(t);
+	run.finish();
+	await first.settle();
+	assert.equal((await shared.read()).tasks[0].status, "fired");
+	assert.deepEqual(history(await shared.read()), [["success", "delivered"]]);
+});
+
+test("a restored task with the same command counts as run, whatever edits it had before", async (t) => {
+	const { shared, run, first, claimed } = await startAndRestore(t, {}, { executionRevision: "from-an-earlier-edit" });
+	await first.refresh();
+	assert.equal((await shared.read()).tasks[0].runOwner.attemptId, claimed.runOwner.attemptId);
+	run.finish();
+	await first.settle();
+	assert.deepEqual(history(await shared.read()), [["success", "delivered"]]);
+});
+
+test("a restored task with another command runs after the current one", async (t) => {
+	const { shared, run, first } = await startAndRestore(t, {}, { command: "edited" }, NO_WAIT);
+	await first.refresh();
+	assert.equal((await shared.read()).tasks[0].status, "pending");
+	run.finish();
+	await first.settle();
+	assert.equal((await shared.read()).tasks[0].runCount, 0);
+	await until(async () => (await shared.read()).tasks[0].status === "fired", "the edited command ran");
+});
+
+for (const [name, change] of Object.entries({
+	disabled: { enabled: false },
+	cancelled: { enabled: false, status: "cancelled" },
+	"claimed by another Pi": { status: "running", startedAt: new Date().toISOString(), runOwner: { pid: process.ppid, attemptId: "other" } },
+	"being stopped by another Pi": { runOwner: { pid: process.ppid, attemptId: "other", stopRequested: true } },
+})) for (const noticed of ["by a refresh", "when the command ends"]) test(`a restored task that is ${name} is not claimed for a running command: noticed ${noticed}`, async (t) => {
+	const { shared, run, first } = await startAndRestore(t, {}, change);
+	const { tasks: [before] } = await shared.read();
+	if (noticed === "by a refresh") {
+		await first.refresh();
+		assert.deepEqual((await shared.read()).tasks, [before]);
+	}
+	run.finish();
+	await first.settle();
+	const { tasks: [task] } = await shared.read();
+	assert.deepEqual([task.status, task.runCount, task.runOwner?.attemptId], [before.status, 0, change.runOwner?.attemptId]);
+});
+
+test("a cancel of a restored task that cannot be saved does not stop its command", async (t) => {
+	const { run, first, hooks, shared } = await startAndRestore(t);
+	const { tasks: [{ id }] } = await shared.read();
+	hooks.mutated = () => { throw new Error("disk full"); };
+	await assert.rejects(first.call("cancel_scheduled_task", { id }), /disk full/);
+	delete hooks.mutated;
+	await first.refresh();
+	assert.equal(run.stopped, false);
+	run.finish();
+	await first.settle();
+	assert.deepEqual(history(await shared.read()), [["success", "delivered"]]);
+});
+
+test("another Pi can stop a command through a restored task that was claimed again", async (t) => {
+	const { shared, run, first } = await startAndRestore(t);
+	await first.refresh();
+	await shared.store.transact((tasks) => { core.cancelScheduledTask(tasks, tasks[0].id); });
+	await first.refresh();
+	assert.equal(run.stopped, true);
+	await first.settle();
+	assert.deepEqual(history(await shared.read()), [["cancelled", "not-requested"]]);
+});
+
+// Starts a command and restores a state without its task. The id is its task's.
+async function startAndLoseTask(t, input) {
+	const shared = await sharedState(t, { revision: 40, tasks: [makeTask({ ...SHELL, name: "lost", scope: "global", ...input })] });
+	const { run, first } = await startCommand(shared);
+	const { tasks: [{ id }] } = await shared.read();
+	await shared.write({ revision: 5, tasks: [makeTask({ message: "restored" })] });
+	await first.refresh();
+	return { shared, run, first, id };
+}
+
+test("a command whose task the state no longer lists is listed until it ends", async (t) => {
+	const { run, first, id } = await startAndLoseTask(t);
+	const listed = async () => (await first.call("list_scheduled_tasks", {})).content[0].text;
+	assert.match(await listed(), new RegExp(`${id} lost .*status=running`));
+	assert.match(await listed(), /restored/);
+	run.finish();
+	await first.settle();
+	assert.doesNotMatch(await listed(), /lost/);
+});
+
+const notified = (first) => {
+	const notices = [];
+	first.context.ui = { notify: (text) => notices.push(text), setWidget() {} };
+	return notices;
+};
+for (const [name, stop] of Object.entries({
+	"the cancel tool": async (h, id) => (await h.call("cancel_scheduled_task", { id })).content[0].text,
+	"the remove tool": async (h, id) => (await h.call("manage_scheduled_task", { action: "remove", id: id.slice(0, -1) })).content[0].text,
+	"/schedule-cancel": async (h, id) => { const notices = notified(h); await h.commands["schedule-cancel"].handler(id, h.context); return notices[0]; },
+	"/schedule-remove": async (h, id) => { const notices = notified(h); await h.commands["schedule-remove"].handler(id, h.context); return notices[0]; },
+})) test(`${name} stops a command whose task the state no longer lists`, async (t) => {
+	const { shared, run, first, id } = await startAndLoseTask(t);
+	const before = await shared.read();
+	const text = await stop(first, id);
+	assert.match(text, new RegExp(`(Cancelled|remove|Removed) scheduled task ${id}`, "i"));
+	assert.equal(run.stopped, true);
+	await first.settle();
+	assert.deepEqual((await shared.read()).tasks, before.tasks);
+	assert.equal(first.turns().length, 0);
+});
+
+test("only a running command of this session can be stopped without its task", async (t) => {
+	const { run, first, id } = await startAndLoseTask(t, { scope: "session" });
+	await assert.rejects(first.call("manage_scheduled_task", { action: "enable", id }), /not found/);
+	await assert.rejects(first.call("manage_scheduled_task", { action: "remove", id: "unknown" }), /not found/);
+	const { getSessionFile } = first.context.sessionManager;
+	first.context.sessionManager.getSessionFile = () => `${SESSION}.other`;
+	await assert.rejects(first.call("cancel_scheduled_task", { id }), /not found/);
+	first.context.sessionManager.getSessionFile = getSessionFile;
+	assert.equal(run.stopped, false);
+	run.finish();
+	await first.settle();
+	await assert.rejects(first.call("cancel_scheduled_task", { id }), /not found/);
+});
+
+for (const change of [{ enabled: false }, { enabled: false, status: "cancelled" }]) test(`a command is stopped when another Pi ${change.status ?? "disabled"} its restored task before it was claimed again`, async (t) => {
+	const { shared, run, first } = await startAndRestore(t);
+	await shared.store.transact((tasks) => { Object.assign(tasks[0], change); });
+	await first.refresh();
+	assert.equal(run.stopped, true);
+	await first.settle();
+	assert.equal((await shared.read()).tasks[0].runCount, 0);
+});
+
+test("a state restored after the command was recorded is not claimed for it", async (t) => {
+	const { shared, run, first, hooks, restore } = await startAndRestore(t);
+	const seen = [];
+	hooks.afterTransact = async ({ tasks }) => {
+		seen.push(tasks[0].status);
+		if (seen.length === 1) await restore();
+	};
+	run.finish();
+	await until(() => seen.length > 1, "the delivery is saved too");
+	assert.deepEqual(seen.slice(0, 2), ["fired", "pending"]);
+	await first.stop();
+	await first.settle();
+});
+
+test("a claim given up because the session changed is not put back", async (t) => {
+	const shared = await sharedState(t, { revision: 40, tasks: [makeTask({ ...SHELL, scope: "global" })] });
+	const hooks = {};
+	const first = await shared.open({ hooks, exec: async () => assert.fail("started") });
+	const second = await shared.open({ mode: "print" });
+	hooks.afterTransact = async ({ tasks: [task] }) => {
+		if (task.status === "running") return first.stop("reload");
+		if (task.lastError) await second.start("reload");
+	};
+	await first.start();
+	await until(async () => (await shared.read()).tasks[0].lastError, "given up");
+	await first.settle();
+	const [task] = (await shared.read()).tasks;
+	assert.deepEqual([task.status, task.runOwner], ["pending", undefined]);
 });
 
 test("a command does not keep the same task of another state file from running", async (t) => {
@@ -570,6 +764,17 @@ test("a command that another Pi recorded as interrupted is stopped", async (t) =
 	await first.settle();
 });
 
+test("a command that another Pi recorded as interrupted is not claimed again by a write", async (t) => {
+	const shared = await sharedState(t, { revision: 40, tasks: [makeTask({ ...SHELL, type: "interval" })] });
+	const { run, first } = await startCommand(shared);
+	await shared.store.transact((tasks) => { core.recoverInterruptedTasks(tasks, new Date(), { isOwnerActive: () => false }); });
+	await first.call("schedule_task", { action: "notify", message: "x", schedule: "1h" });
+	assert.equal(run.stopped, true);
+	await first.settle();
+	const { tasks: [task] } = await shared.read();
+	assert.deepEqual([task.status, task.runOwner, task.runCount], ["pending", undefined, 1]);
+});
+
 test("a second restore that lists the command again lets it be cancelled", async (t) => {
 	const shared = await sharedState(t, { revision: 40, tasks: [makeTask(SHELL)] });
 	const { run, first } = await startCommand(shared);
@@ -617,7 +822,7 @@ test("a command starts although memory still shows the state from before its cla
 	const shared = await sharedState(t, { revision: 40, tasks: [makeTask({ ...SHELL, due: 300 })] });
 	const run = command();
 	const hooks = {};
-	const h = await shared.open({ exec: run.exec, hooks });
+	const h = await shared.open({ exec: run.exec, hooks, sandbox: NO_WAIT });
 	await h.start();
 	await shared.write({ ...await shared.read(), revision: 3 });
 	// The refresh reads the restored file before the claim. The claim then reads it

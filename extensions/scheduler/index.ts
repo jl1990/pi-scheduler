@@ -35,6 +35,8 @@ const STARTUP_PROMPT_HOLD_MS = 3_000;
 const RELOADED_LAUNCH_MS = 5 * 60_000;
 // More than the time between two refreshes, which check the waiting tasks.
 const CLAIM_BEFORE_DEADLINE_MS = 3 * STATE_REFRESH_INTERVAL_MS;
+// The process that runs a command of a restored state claims it again on a refresh.
+const RESTORED_HOLD_MS = 2 * STATE_REFRESH_INTERVAL_MS;
 const DEFAULT_SHELL_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_STORED_OUTPUT_CHARS = 12_000;
 const MAX_PROMPT_OUTPUT_CHARS = 18_000;
@@ -43,6 +45,8 @@ type ScheduledTask = Record<string, any>;
 type TimerHandle =
 	| { kind: "timeout"; handle: NodeJS.Timeout }
 	| { kind: "cron"; handle: Cron };
+
+type SeenState = { tasks: ScheduledTask[]; revision: number; identity: string; savedAt?: number; restoredAt?: number };
 
 type PendingWake = {
 	taskId: string;
@@ -290,7 +294,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	let keepUnsentWakes = false;
 	// A /reload ended this instance before Pi started it.
 	let endedUnstarted = false;
-	const store = createTaskStore({ stateFile: STATE_FILE, sanitize: core.sanitizeTasks, observe: followAttempts });
+	const store = createTaskStore({ stateFile: STATE_FILE, sanitize: core.sanitizeTasks, prepare: restoreClaims, observe: followAttempts });
 	const widgetStore = createWidgetStore({ stateFile: STATE_FILE });
 
 	function isSessionActive(ctx: ExtensionContext, generation = sessionGeneration): boolean {
@@ -309,7 +313,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 
 	// Stops the commands of this process that the state no longer lets run. The
 	// store calls it with every state it sees, in order.
-	function followAttempts({ tasks: current, revision }: { tasks: ScheduledTask[]; revision: number }): void {
+	function followAttempts(state: SeenState): void {
+		noticeRestore(state);
+		const { tasks: current, revision } = state;
 		for (const [attemptId, attempt] of coordination.liveAttempts) {
 			if (attempt.stateFile !== STATE_FILE || attempt.finished) continue;
 			const task = current.find((candidate) => candidate.id === attempt.taskId);
@@ -319,12 +325,53 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				continue;
 			}
 			// Not listed since an earlier revision: the task was removed, or another
-			// process ended the attempt, which leaves it in the history. Otherwise the
-			// state is from before the claim, or was restored from a backup, and the
-			// command is left to finish.
-			const ended = task ? task.history?.some((run) => run.attemptId === attemptId) : revision > (attempt.listedAt ?? Infinity);
-			if (ended) attempt.controller.abort();
+			// process ended the attempt, which leaves it in the history, or turned off a
+			// restored task. Otherwise the state is from before the claim, or was
+			// restored from a backup, and the command is left to finish.
+			const ended = task
+				? task.history?.some((run) => run.attemptId === attemptId) || task.status === "cancelled" || (task.status === "pending" && !task.enabled)
+				: revision > (attempt.listedAt ?? Infinity);
+			if (ended || attempt.claim?.runOwner.stopRequested) attempt.controller.abort();
 			else attempt.listedAt = undefined;
+		}
+	}
+
+	// Revisions and dates only grow, so a state with an older one was restored. The
+	// date also tells a backup of a file that was deleted since, and the revision one
+	// that another Pi has already saved again. After a missing file, or in a process
+	// that starts, there is none to compare, but the store can tell by the file.
+	function noticeRestore({ revision, identity, savedAt, restoredAt }: SeenState): void {
+		const seen = coordination.seenStates.get(STATE_FILE);
+		const older = seen?.identity ? revision <= seen.revision || savedAt! < seen.savedAt : Date.now() - restoredAt! < RESTORED_HOLD_MS;
+		const restored = older && identity && identity !== seen?.identity;
+		const holdUntil = restored ? performance.now() + RESTORED_HOLD_MS : seen?.holdUntil ?? 0;
+		coordination.seenStates.set(STATE_FILE, { revision, identity, savedAt, holdUntil });
+	}
+
+	// Another process may be running a command that a restored state lists as pending.
+	function isHeldAfterRestore(): boolean {
+		return performance.now() < coordination.seenStates.get(STATE_FILE).holdUntil;
+	}
+
+	// The commands of this process that a restored state lists as pending again,
+	// with their tasks. Not if it wants another command, or not to run it, and not
+	// if the command was stopped.
+	function lostClaims(current: ScheduledTask[]): { task: ScheduledTask; claim: ScheduledTask }[] {
+		return [...coordination.liveAttempts.values()].flatMap(({ stateFile, claim, controller }) => {
+			const task = stateFile === STATE_FILE && claim && !controller.signal.aborted && current.find((candidate) => candidate.id === claim.id);
+			return task && task.status === "pending" && task.enabled && !task.runOwner
+				&& ["action", "command", "cwd"].every((key) => task[key] === claim[key])
+				&& !task.history?.some((run) => run.attemptId === claim.runAttemptId) ? [{ task, claim }] : [];
+		});
+	}
+
+	// So that no other process runs them too, and their results are recorded. The
+	// store calls it at the start of every transaction.
+	function restoreClaims(current: ScheduledTask[]): void {
+		for (const { task, claim } of lostClaims(current)) {
+			for (const key of ["status", "lastStatus", "startedAt", "runAttemptId", "executionRevision"]) task[key] = claim[key];
+			// A copy, so that a change that cannot be saved does not reach the claim.
+			task.runOwner = { ...claim.runOwner };
 		}
 	}
 
@@ -446,7 +493,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	// A task that only starts a turn is not claimed until the turn can start. If
 	// the session ends first, the task is still pending for the next one. Without
 	// a later chance to run, it is claimed when due and its wake waits instead.
-	function mustWaitForTurn(task: ScheduledTask | undefined, ctx: ExtensionContext): boolean {
+	// A command does not start a turn, but it waits after a restore.
+	function mustWait(task: ScheduledTask | undefined, ctx: ExtensionContext): boolean {
+		if (task?.action === "shell") return isHeldAfterRestore();
 		if (!task || !isTurnBlocked(ctx)) return false;
 		if (task.action !== "prompt" && !(task.action === "message" && task.triggerTurn !== false)) return false;
 		if (task.expiresAt && Date.parse(task.expiresAt) - Date.now() < CLAIM_BEFORE_DEADLINE_MS) return false;
@@ -456,8 +505,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		return catchUp.maxFire > 0 && missedAt + catchUp.windowHours * 3_600_000 - Date.now() >= CLAIM_BEFORE_DEADLINE_MS;
 	}
 
-	async function waitToStartTurn(taskId: string, ctx: ExtensionContext, generation: number): Promise<void> {
-		while (isSessionActive(ctx, generation) && mustWaitForTurn(tasks.find((task) => task.id === taskId), ctx)) {
+	async function waitToClaim(taskId: string, ctx: ExtensionContext, generation: number): Promise<void> {
+		while (isSessionActive(ctx, generation) && mustWait(tasks.find((task) => task.id === taskId), ctx)) {
 			await new Promise<void>((resolve) => { waitingTasks.push(resolve); });
 		}
 	}
@@ -486,8 +535,17 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		expiryHandles.set(task.id, timer);
 	}
 
+	// The tasks of commands that this process runs and the state does not list,
+	// such as after a restore. One can see and stop them, but not change them.
+	function unlistedTasks(current: ScheduledTask[], ctx: ExtensionContext): ScheduledTask[] {
+		return [...coordination.liveAttempts.values()]
+			.filter(({ stateFile, claim, controller }) => stateFile === STATE_FILE && claim && !controller.signal.aborted
+				&& taskBelongsToSession(claim, ctx) && !current.some((task) => task.id === claim.id))
+			.map(({ claim }) => claim);
+	}
+
 	function visibleTasks(ctx: ExtensionContext): ScheduledTask[] {
-		return tasks.filter((task) => taskBelongsToSession(task, ctx));
+		return tasks.filter((task) => taskBelongsToSession(task, ctx)).concat(unlistedTasks(tasks, ctx));
 	}
 
 	type WidgetView = { expanded: string[]; collapsed: string };
@@ -649,6 +707,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			store,
 			installed: () => installed,
 			isOwnerActive: isRunOwnerActive,
+			mustSave: (current: ScheduledTask[]) => lostClaims(current).length > 0,
 			recoverWakes: (wakes: PendingWake[]) => recoverWakes(wakes, ctx, generation),
 			recoverInterrupted: (current: ScheduledTask[], now: Date, options: any) => {
 				core.expireOverdueTasks(current, now);
@@ -694,7 +753,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	// earlier one in this process, still runs it.
 	function isFiring(taskId: string): boolean {
 		return firing.has(taskId) || [...coordination.liveAttempts.values()]
-			.some((attempt) => attempt.stateFile === STATE_FILE && attempt.taskId === taskId && attempt.claimed);
+			.some((attempt) => attempt.stateFile === STATE_FILE && attempt.taskId === taskId && attempt.claim);
 	}
 
 	// Timers do not count the time a machine sleeps or a change of its clock, so
@@ -724,9 +783,11 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			/* node:coverage ignore next */
 			&& Date.parse(task.nextRun ?? task.dueAt) <= now.getTime() - minOverdueMs);
 		// A later refresh catches up the ones that have to wait. They still count
-		// for the limit, so that it keeps the tasks that were missed last.
+		// for the limit, so that it keeps the tasks that were missed last. Commands
+		// come last instead and wait below, so that their window does not close.
 		const overdue = core.selectCatchUpCronTasks(candidates, now, { windowHours: limits.windowHours, maxFire: limits.remaining })
-			.filter(({ task }: { task: ScheduledTask }) => !mustWaitForTurn(task, ctx));
+			.filter(({ task }: { task: ScheduledTask }) => task.action === "shell" || !mustWait(task, ctx));
+		if (isHeldAfterRestore()) overdue.sort((a: any, b: any) => Number(a.task.action === "shell") - Number(b.task.action === "shell"));
 		if (overdue.length === 0 || !isSessionActive(ctx, generation)) return;
 
 		if (ctx.hasUI) {
@@ -740,7 +801,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		try {
 			for (const { task, missedAt } of overdue) {
 				if (!isSessionActive(ctx, generation)) return;
-				if (mustWaitForTurn(task, ctx)) continue;
+				if (task.action !== "shell" && mustWait(task, ctx)) continue;
 				const claimed = await fireTask(task.id, ctx, generation, {
 					// Cron tasks always have nextRun; dueAt covers state from older releases.
 					/* node:coverage ignore next */
@@ -1214,8 +1275,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		firing.add(taskId);
 		const attemptId = randomUUID();
 		// Listed before the claim is visible to others. listedAt is the last revision
-		// that was seen to list the attempt.
-		const attempt = { stateFile: STATE_FILE, taskId, controller: new AbortController(), listedAt: undefined, claimed: false, finished: false };
+		// that was seen to list the attempt, and claim the claimed task until its
+		// outcome is saved.
+		const attempt = { stateFile: STATE_FILE, taskId, controller: new AbortController(), listedAt: undefined, claim: undefined, finished: false };
 		coordination.liveAttempts.set(attemptId, attempt);
 		let task: ScheduledTask | undefined;
 		let fallbackCwd: string | undefined;
@@ -1223,14 +1285,14 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		try {
 			// Completion can outlive this context. Capture values before any await.
 			fallbackCwd = ctx.cwd;
-			await waitToStartTurn(taskId, ctx, generation);
-			if (!isSessionActive(ctx, generation)) return false;
 			// Claim under the shared state lock. Other Pi processes may have armed the
 			// same cwd/global task, but only one can transition it to running.
-			task = await transactTasks((current) => {
+			const claim = () => transactTasks((current) => {
 				const candidate = current.find((item) => item.id === taskId);
 				if (!candidate || candidate.enabled === false || candidate.status !== "pending" || candidate.runOwner?.stopRequested === true) return undefined;
 				if (!taskRunsHere(candidate, ctx)) return undefined;
+				// This transaction can be the first to see a restored state.
+				if (candidate.action === "shell" && isHeldAfterRestore()) return undefined;
 				// Pending tasks always have nextRun; dueAt and the empty string cover older state.
 				/* node:coverage ignore next */
 				const persistedNextRun = candidate.nextRun ?? candidate.dueAt;
@@ -1252,13 +1314,19 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				});
 				return { ...candidate, runOwner: { ...candidate.runOwner } };
 			});
+			do {
+				await waitToClaim(taskId, ctx, generation);
+				if (!isSessionActive(ctx, generation)) return false;
+				task = await claim();
+			} while (!task && mustWait(tasks.find((item) => item.id === taskId), ctx));
 			if (!task) return false;
-			attempt.claimed = true;
+			attempt.claim = task;
 
 			if (!isSessionActive(ctx, generation)) {
 				await transactTasks((current) => {
 					const persisted = current.find((candidate) => candidate.id === taskId);
 					if (persisted?.runOwner?.attemptId !== attemptId) return;
+					attempt.claim = undefined;
 					if (task?.action === "shell" && shellAttemptStopped(persisted, attemptId)) {
 						core.markScheduledTaskCompleted(current, persisted.id, new Date(), { wakeDisposition: "not-requested" });
 						return;
@@ -1352,6 +1420,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				if (wake?.sessionFile) wakes.push(wake);
 				core.markScheduledTaskCompleted(current, persisted.id, new Date(), result, { ok: result.ok !== false });
 			});
+			attempt.claim = undefined;
 			// Publish only after completion and the replayable payload commit together.
 			let wakeSent = false;
 			if (wake) {
@@ -1463,14 +1532,20 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	async function mutateVisibleTask(
 		ctx: ExtensionContext,
 		id: string,
-		mutator: (visible: ScheduledTask[]) => ScheduledTask,
+		mutator: (visible: ScheduledTask[], unlisted: ScheduledTask[]) => ScheduledTask,
 	): Promise<ScheduledTask> {
 		const task = await transactTasks((current) => {
 			const visible = current.filter((candidate) => taskBelongsToSession(candidate, ctx));
-			return mutator(visible);
+			return mutator(visible, unlistedTasks(current, ctx));
 		});
 		rescheduleAll();
 		return task;
+	}
+
+	function removeVisibleTask(current: ScheduledTask[], ctx: ExtensionContext, id: string): ScheduledTask {
+		const unlisted = unlistedTasks(current, ctx);
+		const removed = core.removeScheduledTask([...current.filter((task) => taskBelongsToSession(task, ctx)), ...unlisted], id);
+		return unlisted.includes(removed) ? core.cancelScheduledTask(unlisted, removed.id) : core.removeScheduledTask(current, removed.id);
 	}
 
 	pi.registerMessageRenderer("scheduled-task", (message, options, theme) => {
@@ -1688,7 +1763,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				return;
 			}
 			try {
-				const task = await mutateVisibleTask(ctx, id, (visible) => core.cancelScheduledTask(visible, id, new Date()));
+				const task = await mutateVisibleTask(ctx, id, (visible, unlisted) => core.cancelScheduledTask([...visible, ...unlisted], id, new Date()));
 				const message = cancellationMessage(task);
 				ctx.ui.notify(message, "info");
 				recordMessage(message, { task });
@@ -1727,11 +1802,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		handler: async (args, ctx) => {
 			const id = args.trim();
 			try {
-				const removed = await transactTasks((current) => {
-					const visible = current.filter((task) => taskBelongsToSession(task, ctx));
-					const visibleRemoved = core.removeScheduledTask(visible, id);
-					return core.removeScheduledTask(current, visibleRemoved.id);
-				});
+				const removed = await transactTasks((current) => removeVisibleTask(current, ctx, id));
 				clearHandle(removed.id);
 				rescheduleAll();
 				ctx.ui.notify(`Removed scheduled task ${removed.id}`, "info");
@@ -1889,7 +1960,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			id: Type.String({ description: "Task id or unique id prefix." }),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const task = await mutateVisibleTask(ctx, params.id, (visible) => core.cancelScheduledTask(visible, params.id, new Date()));
+			const task = await mutateVisibleTask(ctx, params.id, (visible, unlisted) => core.cancelScheduledTask([...visible, ...unlisted], params.id, new Date()));
 			return {
 				content: [{ type: "text", text: cancellationMessage(task) }],
 				details: { task, pending: core.pendingTasks(visibleTasks(ctx)) },
@@ -1941,10 +2012,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				if (params.action === "disable") {
 					return core.disableScheduledTask(visible, params.id, new Date());
 				}
-				if (params.action === "remove") {
-					const visibleRemoved = core.removeScheduledTask(visible, params.id);
-					return core.removeScheduledTask(current, visibleRemoved.id);
-				}
+				if (params.action === "remove") return removeVisibleTask(current, ctx, params.id);
 
 				const updates: Record<string, any> = { ...params };
 				delete updates.action;

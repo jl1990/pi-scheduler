@@ -958,12 +958,12 @@ test("a failure from an attempt that lost ownership is not recorded or published
 		x.timers[0].fired = true;
 		x.timers[0].callback();
 		await until(() => started, "command started");
-		await x.edit((state) => { delete state.tasks[0].runOwner; state.tasks[0].status = "pending"; });
+		await x.edit((state) => { state.tasks[0].runOwner.attemptId = "other"; });
 		gate.reject(new Error("late failure"));
 		await x.h.settle();
 		assert.deepEqual(x.scheduled(), []);
 		const [task] = await x.h.tasks();
-		assert.equal(task.status, "pending");
+		assert.equal(task.status, "running");
 		assert.equal(task.lastError, undefined);
 	} finally { await x.h.close(); }
 });
