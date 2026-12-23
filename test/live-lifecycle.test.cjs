@@ -80,7 +80,7 @@ test("real Pi: a wake held at /reload arrives once afterwards, behind the prompt
 		const prompt = pi.session.prompt("typed text");
 		prompt.catch(() => {}); // reported by the await below
 		await until(() => release, "prompt being prepared");
-		await call(pi, "schedule_task", { action: "prompt", schedule: "0.05s", prompt: "held wake" });
+		await call(pi, "schedule_task", { action: "shell", schedule: "0.05s", command: "true", wakeOn: "always", followUpPrompt: "held wake" });
 		await until(() => lastRun(pi)?.wakeDisposition === "pending", "wake held");
 		await pi.session.reload();
 		await new Promise((resolve) => setTimeout(resolve, 6000)); // past the next refresh
@@ -110,11 +110,11 @@ test("real Pi: a wake does not make Pi reject the prompt that it is preparing", 
 		await until(() => release, "prompt being prepared");
 		assert.equal(pi.session.isIdle, true, "Pi does not count this as busy");
 		await call(pi, "schedule_task", { action: "prompt", schedule: "0.05s", prompt: "scheduled wake" });
-		await until(() => lastRun(pi), "scheduled prompt ran");
-		await new Promise((resolve) => setTimeout(resolve, 200));
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		assert.equal(lastRun(pi), undefined, "not used up while it waits");
 		release();
 		await prompt;
-		await until(() => lastRun(pi).wakeDisposition === "delivered", "delivered after the user's turn");
+		await until(() => lastRun(pi)?.wakeDisposition === "delivered", "delivered after the user's turn");
 		await until(() => pi.session.isIdle, "turns finished");
 		assert.equal(runs.length, 2);
 		assert.match(runs[0], /typed text/);
@@ -143,12 +143,13 @@ for (const mode of ["tui", "rpc"]) {
 			},
 		});
 		try {
-			await until(() => lastRun(pi)?.wakeDisposition === "pending", "wake held for a prompt");
+			await new Promise((resolve) => setTimeout(resolve, 1000));
+			assert.equal(lastRun(pi), undefined, "not used up while it waits for a prompt");
 			assert.equal(runs.length, 0);
 			await until(() => runs.length > 0, "wake sent", 10_000);
 			const waited = Date.now() - launched;
 			assert.ok(waited >= 2900 && waited < 8000, `waited ${waited} ms`);
-			await until(() => lastRun(pi).wakeDisposition === "delivered", "delivered");
+			await until(() => lastRun(pi)?.wakeDisposition === "delivered", "delivered");
 			await until(() => pi.session.isIdle, "turn finished");
 			assert.equal(runs.length, 1);
 			assert.match(runs[0], /overdue wake/);

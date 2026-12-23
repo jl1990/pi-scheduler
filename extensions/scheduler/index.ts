@@ -291,6 +291,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	let catchUp = { windowHours: 0, maxFire: 0, remaining: 0, running: false };
 	// Runs from the user's input until its turn starts.
 	let promptHoldTimer: ReturnType<typeof setTimeout> | undefined;
+	const waitingTasks: (() => void)[] = [];
 	let sessionManager: ExtensionContext["sessionManager"] | undefined;
 	// Set when a shutdown leaves unsent wakes for the next instance to recover.
 	let keepUnsentWakes = false;
@@ -396,10 +397,19 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		wakeDrainTimer = undefined;
 	}
 
-	// Pi can call the handlers of an instance that a /reload has replaced, or not
-	// started yet. The context of a replaced one throws, so this keeps the session.
+	// The context of an instance that Pi has replaced throws.
+	function isReplaced(ctx: ExtensionContext): boolean {
+		try {
+			return !ctx.sessionManager;
+		} catch {
+			return true;
+		}
+	}
+
+	// Pi can call the handlers of an instance that it has replaced, or not started
+	// yet, so this keeps the session. One replaced before that belongs to none.
 	function sessionOf(ctx: ExtensionContext): ExtensionContext["sessionManager"] {
-		return sessionManager ??= ctx.sessionManager;
+		return sessionManager ??= isReplaced(ctx) ? {} as ExtensionContext["sessionManager"] : ctx.sessionManager;
 	}
 
 	function isHeldForPrompt(session: ExtensionContext["sessionManager"]): boolean {
@@ -420,7 +430,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		// Otherwise the instance that starts next sets the timer.
 		if (!activeCtx) return;
 		promptHoldTimer = setTimeout(() => {
-			coordination.promptHolds.delete(session);
+			releasePromptHold(ctx);
 			scheduleWakeDrain(ctx, generation);
 		}, limitMs);
 		promptHoldTimer?.unref?.();
@@ -429,6 +439,25 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	function releasePromptHold(ctx: ExtensionContext): void {
 		clearTimeout(promptHoldTimer);
 		coordination.promptHolds.delete(sessionOf(ctx));
+		recheckWaitingTasks();
+	}
+
+	function isTurnBlocked(ctx: ExtensionContext): boolean {
+		return isLaunching(ctx.sessionManager) || isHeldForPrompt(ctx.sessionManager);
+	}
+
+	function recheckWaitingTasks(): void {
+		for (const recheck of waitingTasks.splice(0)) recheck();
+	}
+
+	// A task that only starts a turn is not claimed until the turn can start. If
+	// the session ends first, the task is still pending for the next one.
+	async function waitToStartTurn(taskId: string, ctx: ExtensionContext, generation: number): Promise<void> {
+		const task = tasks.find((candidate) => candidate.id === taskId);
+		if (task?.action !== "prompt" && !(task?.action === "message" && task.triggerTurn !== false)) return;
+		while (isSessionActive(ctx, generation) && isTurnBlocked(ctx)) {
+			await new Promise<void>((resolve) => { waitingTasks.push(resolve); });
+		}
 	}
 
 	function clearTimers(): void {
@@ -612,6 +641,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	async function refreshFromStore(generation = sessionGeneration): Promise<void> {
 		const ctx = activeCtx;
 		if (!ctx || !isSessionActive(ctx, generation)) return;
+		// The limit of a launch has no timer.
+		recheckWaitingTasks();
 		await coordination.refreshSchedulerState({
 			store,
 			installed: () => installed,
@@ -829,7 +860,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	// Pi looks idle while it prepares the user's prompt, but a turn started then
 	// makes it reject the user's text.
 	function canStartTurn(ctx: ExtensionContext): boolean {
-		return ctx.isIdle() && !isLaunching(ctx.sessionManager) && !isHeldForPrompt(ctx.sessionManager) && !isSingleShot(ctx);
+		return ctx.isIdle() && !isTurnBlocked(ctx) && !isSingleShot(ctx);
 	}
 
 	function canDeliverWakeNow(ctx: ExtensionContext, duringDrain = false): boolean {
@@ -971,7 +1002,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			}
 		} finally {
 			drainingHeldWakes = false;
-			if (drainRequestedWhileDraining) {
+			// A wake held in the meantime kept an interrupted notice from being sent.
+			if (drainRequestedWhileDraining || (!delivered && heldWakes.length > 0)) {
 				drainRequestedWhileDraining = false;
 				scheduleWakeDrain(ctx, generation);
 			}
@@ -1179,6 +1211,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		try {
 			// Completion can outlive this context. Capture values before any await.
 			fallbackCwd = ctx.cwd;
+			await waitToStartTurn(taskId, ctx, generation);
+			if (!isSessionActive(ctx, generation)) return false;
 			// Claim under the shared state lock. Other Pi processes may have armed the
 			// same cwd/global task, but only one can transition it to running.
 			task = await transactTasks((current) => {
@@ -1450,7 +1484,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 
 	pi.on("input", (event, ctx) => {
 		// Input for a running turn is queued into it and starts no turn of its own.
-		if (activeCtx && !ctx.isIdle()) return;
+		if (!isReplaced(ctx) && !ctx.isIdle()) return;
 		// Another extension can send a message before Pi sends its first prompt.
 		if (event.source !== "extension") coordination.launches.set(sessionOf(ctx), 0);
 		// Another extension can handle the input without a turn, so do not wait forever.
@@ -1476,8 +1510,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	}
 
 	pi.on("session_start", async (event, ctx) => {
-		// Pi goes on with its launch, and its context may not throw yet.
-		if (endedUnstarted) return;
+		// Pi goes on with its launch, and the context may not throw yet.
+		if (endedUnstarted || isReplaced(ctx)) return;
 		coordination.liveWakeOwners.add(instanceId);
 		activeCtx = ctx;
 		sessionManager = ctx.sessionManager;
@@ -1564,6 +1598,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		else releasePromptHold(ctx);
 		const session = sessionOf(ctx);
 		if (isLaunching(session) || (endedUnstarted && !coordination.launches.has(session))) coordination.launches.set(session, performance.now() + RELOADED_LAUNCH_MS);
+		recheckWaitingTasks();
 		stopWidgetTick();
 		refreshLoop.stop();
 		if (ctx.hasUI) {

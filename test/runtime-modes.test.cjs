@@ -108,6 +108,13 @@ function limitTimer() {
 	};
 }
 
+// Not claimed, so that the next session still has it if this one ends first.
+function assertUnclaimed(task) {
+	assert.equal(task.status, "pending");
+	assert.equal(task.history, undefined);
+	assert.ok(Date.parse(task.nextRun) < Date.now(), "it is due");
+}
+
 async function promptTask(t) {
 	const shared = await sharedState(t);
 	const limit = limitTimer();
@@ -117,8 +124,7 @@ async function promptTask(t) {
 		h, limit, shared,
 		fire: async () => {
 			await h.call("schedule_task", { action: "prompt", prompt: "wake", schedule: "0.01s" });
-			await until(async () => (await shared.read()).tasks.at(-1).history?.length === 1, "prompt task ran");
-			await h.settle();
+			await sleep(50);
 		},
 	};
 }
@@ -131,7 +137,7 @@ test("a wake waits while Pi prepares the user's prompt, and is sent when that tu
 	await sleep(20);
 	await h.refresh();
 	assert.deepEqual(h.turns(), [], "starting a turn now makes Pi reject the user's text");
-	assert.equal(disposition((await shared.read()).tasks[0]), "pending");
+	assertUnclaimed((await shared.read()).tasks[0]);
 	await h.events.agent_start({}, h.context);
 	await h.events.agent_settled({}, h.context);
 	await until(() => h.turns().length === 1, "sent after the user's turn");
@@ -195,11 +201,14 @@ async function launched(t, sandbox = {}) {
 	const shared = await sharedState(t, { tasks: [interrupted(), saved, overdue], pendingWakes: [savedWake(saved)] });
 	const limit = limitTimer();
 	const h = await shared.open({ sandbox: { ...limit.sandbox, ...sandbox } });
+	// The first wake makes Pi busy.
+	h.context.isIdle = () => h.turns().length === 0;
 	await h.start("startup");
-	await until(async () => (await shared.read()).tasks[2].history?.length === 1, "overdue prompt ran");
+	await sleep(30);
 	await h.refresh();
 	await sleep(20);
 	assert.deepEqual(h.turns(), [], "a turn now makes Pi reject the user's first prompt");
+	assertUnclaimed((await shared.read()).tasks[2]);
 	return { h, limit };
 }
 
@@ -323,10 +332,11 @@ async function reloading(t, sandbox = {}) {
 		return h;
 	};
 	const held = async (h) => {
-		await until(async () => (await shared.read()).tasks[0].history?.length === 1, "overdue prompt ran");
+		await sleep(30);
 		await h.refresh();
 		await sleep(20);
 		assert.deepEqual(h.turns(), [], "a turn now makes Pi reject the user's text");
+		assertUnclaimed((await shared.read()).tasks[0]);
 	};
 	return { limit, open, held };
 }
@@ -413,6 +423,7 @@ test("an instance that a /reload ends before Pi starts it stays ended", async (t
 	await next.start("reload");
 	await held(next);
 	assert.deepEqual(old.turns(), []);
+	assert.equal(old.refreshing(), false);
 	await discover(next, "startup");
 	limit.expire();
 	await until(() => next.turns().length === 1, "sent by the instance that is running");
@@ -431,6 +442,76 @@ test("a message sent before Pi starts the scheduler holds its wakes", async (t) 
 		await h.events.agent_settled({}, h.context);
 		await until(() => h.turns().length === 1, "sent after that turn");
 	});
+});
+
+test("no event reaches the user as an error in an instance that Pi replaced before it started", async (t) => {
+	const { open } = await reloading(t);
+	for (const first of ["session_start", "resources_discover", "input", "agent_start"]) {
+		const h = await open();
+		const names = Object.keys(h.events).filter((name) => name !== "session_shutdown" && name !== first);
+		for (const name of [first, ...names]) {
+			await h.events[name]({ type: name, reason: "startup", source: "interactive", text: "hi", message: { role: "user", content: "hi" } }, staleContext);
+		}
+	}
+	const h = await open();
+	await h.start("resume");
+	await until(() => h.turns().length === 1, "nothing of them is left");
+});
+
+test("a message queued into a turn before the scheduler starts holds nothing", async (t) => {
+	const { limit, open } = await reloading(t);
+	const h = await open();
+	h.context.isIdle = () => false;
+	await h.events.input({ type: "input", text: "steer", source: "interactive", streamingBehavior: "steer" }, h.context);
+	h.context.isIdle = () => true;
+	await h.start("new");
+	await until(() => h.turns().length === 1, "wake sent");
+	assert.equal(limit.armed.length, 0);
+});
+
+test("a task that starts a turn is not used up by a session that ends during its launch", async (t) => {
+	for (const reason of ["new", "quit", "reload"]) for (const extra of [{ action: "prompt", prompt: "overdue" }, { action: "message", message: "overdue", triggerTurn: true }]) {
+		await t.test(`${reason}, ${extra.action}`, async (t) => {
+			const shared = await sharedState(t, { tasks: [makeTask({ ...extra, due: -1000 })] });
+			const old = await shared.open();
+			await old.start("startup");
+			await discover(old, "startup");
+			await sleep(30);
+			await old.refresh();
+			await old.stop(reason);
+			await sleep(30);
+			const [task] = (await shared.read()).tasks;
+			assertUnclaimed(task);
+			assert.equal(task.lastError, undefined);
+			assert.deepEqual([...globalThis[Symbol.for("pi-scheduler.liveAttempts")].values()].filter(({ stateFile }) => stateFile === shared.file), []);
+			const next = await shared.open();
+			await next.start("resume");
+			await until(() => next.turns().length === 1, "sent by the next session");
+			assert.deepEqual(old.turns(), []);
+			await until(async () => (await shared.read()).tasks[0].history?.length === 1, "run recorded");
+		});
+	}
+});
+
+test("a task that waits runs when the limit of the launch has passed", async (t) => {
+	let ahead = 0;
+	const { open, held } = await reloading(t, { performance: { now: () => performance.now() + ahead } });
+	const old = await open();
+	await old.start("startup");
+	await old.stop("reload");
+	const next = await open(old.context);
+	await next.start("reload");
+	await held(next);
+	ahead = 6 * 60_000;
+	await next.refresh();
+	await until(() => next.turns().length === 1, "sent after the limit");
+});
+
+test("other tasks run during the launch", async (t) => {
+	const shared = await sharedState(t, { tasks: [makeTask({ action: "message", message: "note", triggerTurn: false, due: -1000 })] });
+	const h = await shared.open();
+	await h.start("startup");
+	await until(async () => (await shared.read()).tasks[0].status === "fired", "message shown");
 });
 
 test("a message before the scheduler starts does not hide the launch from a /reload", async (t) => {
@@ -536,7 +617,7 @@ test("/reload keeps holding wakes for the prompt that Pi is still preparing", as
 	next.context.sessionManager = h.context.sessionManager;
 	await next.start("reload");
 	await next.call("schedule_task", { action: "prompt", prompt: "wake", schedule: "0.01s" });
-	await until(async () => disposition((await shared.read()).tasks[0]) === "pending", "wake held");
+	await sleep(50);
 	await next.events.agent_settled({}, next.context);
 	await sleep(20);
 	await next.refresh();
