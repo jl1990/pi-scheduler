@@ -486,12 +486,15 @@ function splitScheduleCommand(args, nowValue = new Date()) {
 		}
 		// "2027 Feb 30 pay rent" would otherwise fire on February 1.
 		const words = start.split(" ");
-		const complete = /\d([-/.])\d{1,2}\1\d/.test(bestMatch.schedule);
+		const complete = /\d([-/.]|,? )\d{1,2}\1\d/.test(bestMatch.schedule);
 		for (const more of kind === "absolute" && !complete ? [words.slice(0, 1), words.slice(0, 2)] : []) {
 			if (!/^\d+$/.test(more.at(-1))) continue;
 			const day = [bestMatch.schedule.replace(/^(?:on|at) /i, ""), ...more].join(" ");
 			const written = writtenDate(day);
-			if (written && Number.isNaN(localDateMs(...written))) {
+			// "Dec 2027 45 people" and "2027 13 45 dinner" name no day.
+			const [, month, date] = written ?? [];
+			const namesDay = month >= 1 && month <= 12 && (more.length === 2 || (date >= 1 && date <= 31));
+			if (namesDay && Number.isNaN(localDateMs(...written))) {
 				throw new Error(`"${day}" is not a day that exists; put '::' before the payload, and use YYYY-MM-DD for a date`);
 			}
 		}
