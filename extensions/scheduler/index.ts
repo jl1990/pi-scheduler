@@ -50,6 +50,7 @@ type PendingWake = {
 	sessionFile?: string;
 	pid: number;
 	instanceId?: string;
+	process?: Record<string, any>;
 	action: "shell" | "prompt" | "message";
 	content: string;
 	details?: Record<string, any>;
@@ -107,21 +108,10 @@ function taskRunsHere(task: ScheduledTask, ctx: ExtensionContext): boolean {
 	return taskBelongsToSession(task, ctx) && (task.scope === "session" || !isSingleShot(ctx));
 }
 
-function isProcessAlive(owner: Record<string, any> | undefined): boolean {
-	const pid = Number(owner?.pid);
-	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error: any) {
-		return error?.code === "EPERM";
-	}
-}
-
 function isRunOwnerActive(owner: Record<string, any> | undefined): boolean {
 	// A matching PID alone does not identify a scheduler after a restart.
 	if (owner?.pid === process.pid) return coordination.liveAttempts.has(owner.attemptId);
-	return isProcessAlive(owner);
+	return coordination.isProcessAlive(owner);
 }
 
 function scheduledPromptHeader(task: ScheduledTask): string {
@@ -263,6 +253,7 @@ function cancellationMessage(task: ScheduledTask): string {
 
 export default function schedulerExtension(pi: ExtensionAPI) {
 	const instanceId = randomUUID();
+	const wakeOwner = { pid: process.pid, instanceId, process: { ...coordination.processIdentity, instanceId } };
 	let tasks: ScheduledTask[] = [];
 	let handles = new Map<string, TimerHandle>();
 	let expiryHandles = new Map<string, NodeJS.Timeout>();
@@ -914,14 +905,15 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	function orphaned(wake: PendingWake): boolean {
 		// A matching PID alone does not identify a scheduler after a restart.
 		if (wake.pid === process.pid) return !coordination.liveWakeOwners.has(wake.instanceId);
-		return !isProcessAlive(wake);
+		return !coordination.isProcessAlive(wake);
 	}
 
 	function expirable(wake: PendingWake, now = Date.now()): boolean {
-		// A live PID in another process proves nothing: the OS may have given a
-		// dead owner's PID to an unrelated program. Only schedulers in this
-		// process are known to be alive. A scheduler elsewhere that still holds
-		// the wake in memory delivers it anyway and records the real outcome.
+		// A live PID in another process proves nothing: isProcessAlive cannot always
+		// tell that the OS gave a dead owner's PID to an unrelated program. Only
+		// schedulers in this process are known to be alive. A scheduler elsewhere
+		// that still holds the wake in memory delivers it anyway and records the
+		// real outcome.
 		const heldHere = wake.pid === process.pid && coordination.liveWakeOwners.has(wake.instanceId);
 		return Date.parse(wake.createdAt) < now - PENDING_WAKE_TTL_MS && !heldHere;
 	}
@@ -936,7 +928,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		const available = (wake: PendingWake) => !isSingleShot(ctx) && wake.sessionFile === sessionFile && orphaned(wake)
 			&& !unsavedOutcomes.has(wake.attemptId);
 		// The periodic refresh also expires old wakes nobody here can recover,
-		// such as one whose PID the OS gave to another program.
+		// such as one of a session that is not opened again.
 		if (!snapshot.some(wake => available(wake) || expirable(wake))) return;
 		// Recheck under the shared lock. Only the winning process queues these
 		// records, and another process may take over if it exits before ack.
@@ -945,8 +937,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			expireOldWakes(current, wakes);
 			const owned = wakes.filter(available);
 			for (const wake of owned) {
-				wake.pid = process.pid;
-				wake.instanceId = instanceId;
+				Object.assign(wake, wakeOwner);
 			}
 			return owned;
 		});
@@ -1257,7 +1248,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 					candidate.dueAt = claimOptions.occurrence;
 				}
 				core.markScheduledTaskRunning(current, candidate.id, claimedAt, {
-					runOwner: { pid: process.pid, attemptId, sessionFile: currentSessionFile(ctx) },
+					runOwner: { pid: process.pid, process: coordination.processIdentity, attemptId, sessionFile: currentSessionFile(ctx) },
 				});
 				return { ...candidate, runOwner: { ...candidate.runOwner } };
 			});
@@ -1303,7 +1294,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				const persisted = current.find((candidate) => candidate.id === taskId);
 				if (persisted?.runOwner?.attemptId !== attemptId) return;
 				const owner = {
-					taskId, attemptId, sessionFile: persisted.runOwner.sessionFile, pid: process.pid, instanceId,
+					taskId, attemptId, sessionFile: persisted.runOwner.sessionFile, ...wakeOwner,
 					createdAt: new Date().toISOString(),
 				};
 				// The current configuration wins over the snapshot that launched the
