@@ -20,7 +20,7 @@ Prompt loops suit checks that need agent judgment every time. Broader packages s
 pi install npm:@jl1990/pi-scheduler
 ```
 
-Restart Pi or run `/reload`. Ask for a scheduled task in plain language, or try:
+Restart Pi or run `/reload`. After an upgrade, restart every open Pi: `/reload` can leave parts of the old version loaded. Ask for a scheduled task in plain language, or try:
 
 ```text
 /remind 20m take a break
