@@ -550,6 +550,20 @@ test("a peer checks a temporary guard after the parent becomes writable and recl
 	await rmdir(await lock());
 	const peer = createTaskStore({ stateFile });
 	try {
+		// A fresh peer can write to the parent but can no longer search the
+		// temporary directory. Simulate the denied lookup even when running as root.
+		await runNode(`
+			const assert = require("node:assert/strict");
+			const fs = require("node:fs/promises");
+			const [modulePath, stateFile, guard] = process.argv.slice(1);
+			const stat = fs.stat;
+			fs.stat = async (file, ...args) => {
+				if (file === guard) throw Object.assign(new Error("access denied"), { code: "EACCES" });
+				return stat(file, ...args);
+			};
+			const peer = require(modulePath).createTaskStore({ stateFile });
+			assert.rejects(peer.tryLockCommand("id"), { code: "EACCES" });
+		`, [require.resolve("../extensions/scheduler/task-store.cjs"), stateFile, temporary]);
 		assert.equal(await peer.tryLockCommand("id"), undefined);
 	} finally {
 		await release();
@@ -592,7 +606,7 @@ test("a temporary directory that cannot hold a lock does not stop commands", asy
 	await writeFile(process.env.TMPDIR, "");
 	await (await store.tryLockCommand("id"))();
 	await rm(process.env.TMPDIR);
-	await mkdir(process.env.TMPDIR, { mode: 0 });
+	await mkdir(process.env.TMPDIR, { mode: 0o500 });
 	await (await store.tryLockCommand("id"))();
 
 	// Neither the parent nor the temporary directory: the home directory is next.

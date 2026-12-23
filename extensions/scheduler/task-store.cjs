@@ -247,7 +247,8 @@ function createTaskStore(options) {
 			await stat(file + ".lock");
 			return true;
 		} catch (error) {
-			if (NOT_THERE.includes(error.code) || error.code === "EACCES") return false;
+			// A denied lookup can hide a live guard from before a folder restore.
+			if (NOT_THERE.includes(error.code)) return false;
 			throw error;
 		}
 	}
