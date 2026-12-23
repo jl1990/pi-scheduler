@@ -542,6 +542,38 @@ test("a missed cron prompt that has to wait does not delay the other missed cron
 	});
 });
 
+test("a slow cron command does not cost a waiting prompt its catch-up window", async (t) => {
+	let ahead = 0;
+	const missed = (seconds, input) => {
+		const at = new Date(Date.now() - seconds * 1000);
+		at.setMilliseconds(0);
+		const schedule = [at.getSeconds(), at.getMinutes(), at.getHours(), "* * *"].join(" ");
+		return cron({ ...input, schedule, due: at.getTime() - Date.now() });
+	};
+	const shared = await sharedState(t, { tasks: [
+		missed(3580, overduePrompt), missed(3590, overdueShell), missed(3595, overdueShell),
+	] });
+	const ran = [];
+	const h = await shared.open({
+		env: { PI_SCHEDULER_CATCHUP_WINDOW_H: "1", PI_SCHEDULER_CATCHUP_MAX: "2" },
+		sandbox: { Date: clock(() => ahead) },
+		exec: async (_shell, args) => {
+			ran.push(args.at(-1));
+			await discover(h, "startup");
+			await h.events.agent_start({}, h.context);
+			ahead += 30_000;
+			return { code: 0, stdout: "", stderr: "" };
+		},
+	});
+	await h.start("startup");
+	await h.settle();
+	await h.refresh();
+	await h.settle();
+	assert.deepEqual((await shared.read()).tasks.map(task => task.runCount), [1, 1, 0]);
+	assert.equal(ran.length, 1);
+	await until(() => h.turns().length === 1, "the eligible prompt ran once");
+});
+
 test("a prompt that the user sends during the catch-up does not delay the commands behind it", async (t) => {
 	const shared = await sharedState(t, { tasks: [
 		cron({ ...overdueShell, command: "first", schedule: "* * * * *" }),

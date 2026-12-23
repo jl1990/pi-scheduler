@@ -346,13 +346,20 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	function noticeRestore({ revision, identity, savedAt, restoredAt }: SeenState): void {
 		const seen = coordination.seenStates.get(STATE_FILE);
 		const backdated = revision <= seen?.highest && savedAt! < seen.latest;
-		const older = seen?.identity ? revision <= seen.revision || backdated : Date.now() - restoredAt! < RESTORED_HOLD_MS;
-		const restored = older && identity && identity !== seen?.identity;
+		const older = seen?.identity && (revision <= seen.revision || backdated);
+		// A writer can advance the revision before we see the backup. Only
+		// trust the disk clock alone on startup. A later save confirms the
+		// restore time, and further saves must not extend the same hold.
+		const recent = restoredAt !== undefined && restoredAt !== seen?.restoredAt
+			&& Date.now() - restoredAt < RESTORED_HOLD_MS
+			&& (!seen?.identity || savedAt! >= restoredAt);
+		const restored = (older || recent) && identity && identity !== seen?.identity;
 		const holdUntil = restored ? performance.now() + RESTORED_HOLD_MS : seen?.holdUntil ?? 0;
-		// Only once by the date alone, so that such a clock cannot renew the wait for ever.
-		const highest = backdated && revision > seen.revision ? revision : Math.max(revision, seen?.highest ?? 0);
+		// Consecutive writes from a slow clock must not renew the wait forever.
+		// A jump to another backup still needs the original high-water mark.
+		const highest = backdated && revision === seen.revision + 1 ? revision : Math.max(revision, seen?.highest ?? 0);
 		const latest = Math.max(savedAt || 0, seen?.latest ?? 0);
-		coordination.seenStates.set(STATE_FILE, { revision, highest, latest, identity, holdUntil });
+		coordination.seenStates.set(STATE_FILE, { revision, highest, latest, identity, restoredAt, holdUntil });
 	}
 
 	// Another process may be running a command that a restored state lists as pending.
@@ -790,11 +797,15 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			// Cron tasks always have nextRun; dueAt covers state from older releases.
 			/* node:coverage ignore next */
 			&& Date.parse(task.nextRun ?? task.dueAt) <= now.getTime() - minOverdueMs);
-		// A later refresh catches up the ones that have to wait. They still count
-		// for the limit, so that it keeps the tasks that were missed last. Commands
-		// come last instead and wait below, so that their window does not close.
-		const overdue = core.selectCatchUpCronTasks(candidates, now, { windowHours: limits.windowHours, maxFire: limits.remaining })
-			.filter(({ task }: { task: ScheduledTask }) => task.action === "shell" || !mustWait(task, ctx));
+		// Select once against the original window and budget. A slow command
+		// can outlast the window while the prompt ahead of it waits for Pi.
+		const selected = core.selectCatchUpCronTasks(candidates, now, { windowHours: limits.windowHours, maxFire: limits.remaining });
+		const waiting = [];
+		const overdue = [];
+		for (const entry of selected) {
+			if (entry.task.action !== "shell" && mustWait(entry.task, ctx)) waiting.push(entry);
+			else overdue.push(entry);
+		}
 		if (isHeldAfterRestore()) overdue.sort((a: any, b: any) => Number(a.task.action === "shell") - Number(b.task.action === "shell"));
 		if (overdue.length === 0 || !isSessionActive(ctx, generation)) return;
 
@@ -807,16 +818,24 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 
 		limits.running = true;
 		try {
-			for (const { task, missedAt } of overdue) {
-				if (!isSessionActive(ctx, generation)) return;
-				if (task.action !== "shell" && mustWait(task, ctx)) continue;
-				const claimed = await fireTask(task.id, ctx, generation, {
-					// Cron tasks always have nextRun; dueAt covers state from older releases.
-					/* node:coverage ignore next */
-					expectedNextRun: task.nextRun ?? task.dueAt,
-					occurrence: missedAt.toISOString(),
-				});
-				if (claimed) limits.remaining--;
+			// Recheck deferred prompts after the commands, even when the hold
+			// began partway through this batch. Never block the next refresh.
+			for (const batch of [overdue, waiting]) {
+				for (const entry of batch) {
+					if (!isSessionActive(ctx, generation)) return;
+					const { task, missedAt } = entry;
+					if (task.action !== "shell" && mustWait(task, ctx)) {
+						if (batch === overdue) waiting.push(entry);
+						continue;
+					}
+					const claimed = await fireTask(task.id, ctx, generation, {
+						// Cron tasks always have nextRun; dueAt covers state from older releases.
+						/* node:coverage ignore next */
+						expectedNextRun: task.nextRun ?? task.dueAt,
+						occurrence: missedAt.toISOString(),
+					});
+					if (claimed) limits.remaining--;
+				}
 			}
 		} finally {
 			limits.running = false;

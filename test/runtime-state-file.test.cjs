@@ -243,8 +243,10 @@ async function restoredWhileOtherRuns(t, { due = -1000, env, sandbox, ...input }
 	const time = monotonic();
 	const runs = [];
 	const updatedAt = new Date(Date.now() - 60_000).toISOString();
-	const shared = await sharedState(t, { revision: 40, updatedAt, tasks: [makeTask({ action: "shell", command: "slow", scope: "global", due, ...input })] });
-	const backup = await shared.read();
+	// Only the backup is old. Backdating the initial file would simulate an
+	// extra restore before the other process even gets its first claim.
+	const shared = await sharedState(t, { revision: 40, tasks: [makeTask({ action: "shell", command: "slow", scope: "global", due, ...input })] });
+	const backup = { ...await shared.read(), updatedAt };
 	const claim = () => shared.store.transact((tasks) => {
 		core.markScheduledTaskRunning(tasks, tasks[0].id, new Date(), { runOwner: { pid: process.ppid, attemptId: "other" } });
 	});
@@ -335,6 +337,31 @@ for (const [what, age, held] of [["was just restored", 60_000, true], ["another 
 	});
 }
 
+test("a fresh Pi waits even when another Pi already saved the restored backup at startup", async (t) => {
+	const x = await restoredWhileOtherRuns(t);
+	await x.restore();
+	// Each Pi starts with no memory of the file. Only the owner knows it is running.
+	const freshPi = () => x.shared.open({
+		modules: { "./scheduler-coordination.cjs": () => ({ seenStates: new Map(), liveAttempts: new Map() }) },
+		sandbox: { performance: x.time.performance },
+		exec: async (_shell, [, command]) => { x.runs.push(command); return { code: 0, stdout: "", stderr: "" }; },
+	});
+	const second = await freshPi();
+	await second.start();
+	assert.notEqual((await x.shared.read()).updatedAt, x.backup.updatedAt);
+	const third = await freshPi();
+	await third.start();
+	await assertHeld(x, third);
+	await x.claim();
+	x.time.offset += 20_000;
+	for (const pi of [second, third]) {
+		await pi.refresh();
+		await pi.settle();
+	}
+	assert.deepEqual(x.runs, []);
+	assert.equal((await x.shared.read()).tasks[0].runOwner.attemptId, "other");
+});
+
 test("a Pi that starts long after a state file was restored does not wait with its commands", async (t) => {
 	const time = clock();
 	const runs = [];
@@ -376,6 +403,41 @@ for (const saved of [false, true]) test(`a newer backup that replaces an older o
 	await x.h.refresh();
 	await assertHeld(x, x.h);
 	await assertRunsAfterwards(x, x.h);
+});
+
+test("successively newer backups below the original revision still give the owner time to reclaim", async (t) => {
+	const x = await restoredWhileOtherRuns(t);
+	for (const revision of [20, 30]) {
+		await x.shared.write({ revision, updatedAt: new Date(Date.now() - (60 - revision) * 3000).toISOString() });
+		await x.h.refresh();
+		x.time.offset += 11_000;
+	}
+	await x.restore();
+	await x.h.refresh();
+	await assertHeld(x, x.h);
+	await assertRunsAfterwards(x, x.h);
+});
+
+test("a running Pi sees a restore even if it missed the backup and its revision increased", async (t) => {
+	const shared = await sharedState(t, { revision: 30 });
+	const time = monotonic();
+	const runs = [];
+	const h = await shared.open({
+		sandbox: { performance: time.performance },
+		exec: async (_shell, [, command]) => { runs.push(command); return { code: 0, stdout: "", stderr: "" }; },
+	});
+	await h.start();
+	// Another Pi saved the backup, claimed the command and is still running
+	// it. A third Pi has already rewritten the restored file before our tick.
+	await shared.write({
+		revision: 40, updatedAt: new Date(Date.now() - 60_000).toISOString(),
+		tasks: [makeTask({ action: "shell", command: "slow", scope: "global", due: -1000 })],
+	});
+	await shared.store.transact(() => {});
+	await h.refresh();
+	await assertHeld({ shared, time, runs }, h);
+	await shared.store.transact(() => {});
+	await assertRunsAfterwards({ time, runs }, h);
 });
 
 test("a backup that replaces a new state file also counts as restored", async (t) => {

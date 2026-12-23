@@ -107,7 +107,7 @@ function createTaskStore(options) {
 			const raw = await readFile(stateFile, "utf8");
 			const parsed = JSON.parse(raw);
 			// The time of the last write or rename; a copy that keeps the dates of a backup changes it too.
-			const changedAt = (await stat(stateFile)).ctimeMs;
+			const changedAt = Math.floor((await stat(stateFile)).ctimeMs);
 			const savedAt = Date.parse(parsed.updatedAt);
 			const pendingWakes = Array.isArray(parsed.pendingWakes) ? parsed.pendingWakes.filter(validWake) : [];
 			// Give undated legacy wakes a full retention period. The next transaction saves the date.
@@ -118,7 +118,10 @@ function createTaskStore(options) {
 				revision: Number.isSafeInteger(parsed.revision) && parsed.revision >= 0 ? parsed.revision : 0,
 				identity: identityOf(raw),
 				savedAt,
-				...(changedAt - savedAt > MAX_WRITE_MS && { restoredAt: changedAt }),
+				// A startup transaction rewrites updatedAt before the previous owner
+				// can refresh. Keep the original restore time across those writes.
+				...(changedAt - savedAt > MAX_WRITE_MS ? { restoredAt: changedAt }
+					: Number.isFinite(parsed.restoredAt) && { restoredAt: parsed.restoredAt }),
 			};
 		} catch (error) {
 			if (error?.code === "ENOENT") return { tasks: [], pendingWakes: [], revision: 0, identity: "" };
@@ -126,9 +129,9 @@ function createTaskStore(options) {
 		}
 	}
 
-	async function writeUnlocked({ tasks, pendingWakes, revision, savedAt }, assertLock) {
+	async function writeUnlocked({ tasks, pendingWakes, revision, savedAt, restoredAt }, assertLock) {
 		await mkdir(dirname(stateFile), { recursive: true, mode: 0o700 });
-		const payload = JSON.stringify({ version: 2, revision, updatedAt: new Date(savedAt).toISOString(), tasks, pendingWakes }, null, 2) + "\n";
+		const payload = JSON.stringify({ version: 2, revision, updatedAt: new Date(savedAt).toISOString(), restoredAt, tasks, pendingWakes }, null, 2) + "\n";
 		const tmp = `${stateFile}.${process.pid}.${randomUUID()}.tmp`;
 		try {
 			assertLock();
