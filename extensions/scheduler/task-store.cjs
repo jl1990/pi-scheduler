@@ -11,6 +11,7 @@ const lockfileFs = createRequire(require.resolve("proper-lockfile"))("graceful-f
 
 const LOCK_UPDATE_MS = 2_000;
 const LOCK_STALE_MS = 10_000;
+const RETAKE_LOCK_MS = 1_000;
 
 // proper-lockfile caches its mtime precision on the fs object with a non-configurable
 // property. Hosts may hand modules out through a Proxy whose reads do not reflect that
@@ -183,30 +184,46 @@ function createTaskStore(options) {
 		});
 	}
 
-	// A command holds its own lease across the shell and the final state write.
+	// A command holds its own lock across the shell and the final state write.
 	// Never wait for it under the state lock. Keep the heartbeat observation
 	// across refreshes so a dead owner's lock eventually becomes reclaimable.
-	async function tryLockCommand(id, controller) {
+	async function tryLockCommand(id) {
 		const file = stateFile + ".run-" + identityOf(id);
+		let release, retaking, retry;
+		let ended = false;
+		const lock = (fs) => lockfile.lock(file, {
+			fs, realpath: false, retries: 0, stale: LOCK_STALE_MS, update: LOCK_UPDATE_MS,
+			onCompromised: () => {
+				release = undefined;
+				retaking = retake(createLockFs(lockfileFs));
+			},
+		});
+		// The state folder can be replaced, or out of reach for a while. That is
+		// no reason to stop the command, so take the lock again as soon as possible.
+		const retake = async (fs) => {
+			if (ended) return;
+			try {
+				release = await lock(fs);
+			} catch {
+				retry = setTimeout(() => { retaking = retake(fs); }, RETAKE_LOCK_MS);
+				retry.unref();
+			}
+		};
 		const fs = contenders.get(id) ?? createLockFs(lockfileFs);
-		let compromised = false;
 		try {
-			const release = await lockfile.lock(file, {
-				fs, realpath: false, retries: 0, stale: LOCK_STALE_MS, update: LOCK_UPDATE_MS,
-				onCompromised() {
-					compromised = true;
-					controller.abort();
-				},
-			});
-			contenders.delete(id);
-			return async () => {
-				if (!compromised) await release();
-			};
+			release = await lock(fs);
 		} catch (error) {
 			if (error.code !== "ELOCKED") throw error;
 			contenders.set(id, fs);
 			return undefined;
 		}
+		contenders.delete(id);
+		return async () => {
+			ended = true;
+			await retaking;
+			clearTimeout(retry);
+			await release?.();
+		};
 	}
 
 	return { read, transact, tryLockCommand };

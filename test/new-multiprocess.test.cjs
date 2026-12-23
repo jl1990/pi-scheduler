@@ -169,3 +169,34 @@ test("replacing tasks.json cannot start a second copy of a live command or block
 		await h.close();
 	}
 });
+
+test("replacing the whole state folder neither stops a live command nor starts a second copy", async () => {
+	const h = await createMultiprocessHarness(ROOT);
+	const owner = h.worker("owner");
+	const peer = h.worker("peer");
+	const finish = path.join(h.dir, "finish");
+	try {
+		await owner.call("start");
+		await peer.call("start");
+		await owner.call("schedule", {
+			action: "shell", schedule: "0.5s", scope: "global", wakeOn: "never",
+			command: `${shellCommand(h.markerFile)}; until test -f ${shQuote(finish)}; do sleep 0.05; done; ${shellCommand(h.markerFile, "end")}`,
+		});
+		const backup = await fs.readFile(h.stateFile);
+		const runs = () => fs.readFile(h.markerFile, "utf8").catch(() => "");
+		await waitFor(async () => (await runs()) === "run\n", "the command started");
+		const folder = path.dirname(h.stateFile);
+		const locks = async () => (await fs.readdir(folder)).filter((name) => name.includes(".run-"));
+		// The copy of the folder has the old state and no lock.
+		for (const name of await locks()) await fs.rmdir(path.join(folder, name));
+		await fs.writeFile(h.stateFile, backup);
+		await waitFor(async () => (await locks()).length === 1, "the owner took its lock again");
+		await waitFor(async () => (await h.tasks()).tasks[0].status === "running", "the owner claimed the task again");
+		await fs.writeFile(finish, "");
+		await waitFor(async () => (await h.tasks()).tasks[0].status === "fired", "the command finished");
+		assert.equal(await runs(), "run\nend\n");
+	} finally {
+		await fs.writeFile(finish, "");
+		await h.close();
+	}
+});

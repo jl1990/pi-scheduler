@@ -1343,7 +1343,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				// The file can be replaced while a command runs. Its separate lease
 				// survives a restore and is held through the outcome transaction.
 				if (candidate.action === "shell") {
-					releaseCommand = await store.tryLockCommand(taskId, attempt.controller);
+					releaseCommand = await store.tryLockCommand(taskId);
 					if (!releaseCommand) throw COMMAND_BUSY;
 				}
 				const claimedAt = new Date();

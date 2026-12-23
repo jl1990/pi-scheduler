@@ -5,6 +5,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs/promises");
+const path = require("node:path");
 const core = require("../extensions/scheduler/scheduler-core.cjs");
 const { until } = require("./helpers/runtime-harness.cjs");
 const { DEAD_PID, SESSION, deferred, makeTask, makeRunning, sharedState } = require("./helpers/shared-state.cjs");
@@ -873,10 +875,25 @@ test("a command starts although memory still shows the state from before its cla
 	assert.equal((await shared.read()).tasks[0].history[0].outcome.status, "success");
 });
 
+test("a command goes on when its lock disappears while it runs", async (t) => {
+	const shared = await sharedState(t, { tasks: [makeTask(SHELL)] });
+	const { run, first } = await startCommand(shared);
+	const dir = path.dirname(shared.file);
+	const locks = async () => (await fs.readdir(dir)).filter((name) => name.includes(".run-"));
+	const [lock] = await locks();
+	await fs.rmdir(path.join(dir, lock));
+	await until(async () => (await locks()).length === 1, "took the lock again", 4000);
+	assert.equal(run.stopped, false);
+	run.finish();
+	await first.settle();
+	assert.deepEqual(history(await shared.read()).map(([status]) => status), ["success"]);
+	assert.deepEqual(await locks(), []);
+});
+
 test("a busy command lease skips the write and the next refresh retries after release", async (t) => {
 	const task = makeTask(SHELL);
 	const shared = await sharedState(t, { tasks: [task] });
-	const release = await shared.store.tryLockCommand(task.id, new AbortController());
+	const release = await shared.store.tryLockCommand(task.id);
 	let runs = 0;
 	const h = await shared.open({ exec: async () => {
 		runs++;

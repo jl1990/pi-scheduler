@@ -143,7 +143,7 @@ Task ids accept a unique prefix; an ambiguous prefix is rejected. `::` is option
 
 Tasks live in `~/.pi/agent/state/scheduler/tasks.json` (or `PI_SCHEDULER_STATE_FILE`). The `widget.json` preferences live beside it. Pi processes share the state through atomic transactions and refresh it every five seconds.
 
-Each running shell task holds a separate lock beside the state file until Pi saves the outcome. Replacing `tasks.json` leaves that lock in place. Other Pi processes skip that task ID while the lock is held and can run unrelated tasks. Leave the lock directories alone when restoring a backup. Restart all Pi processes after upgrading so that every scheduler uses the locks.
+Each running shell task holds a separate lock beside the state file until Pi saves the outcome. Replacing `tasks.json` leaves that lock in place. Other Pi processes skip that task ID while the lock is held and can run unrelated tasks. If the lock disappears, for example because the whole folder was restored, the command goes on and its Pi takes the lock again within a few seconds. Restart all Pi processes after upgrading so that every scheduler uses the locks.
 
 When Pi detects a restore, it gives each command owner time to reclaim its task and record the result. Shell tasks may wait 10 to 15 seconds. The optional `restoredAt` timestamp lets other Pi processes recognize the restore after a save. Clock differences can also trigger a wait. Repeated writes cannot keep extending the wait for the same attempt. A task whose `expiresIn` deadline passes while waiting expires without running.
 

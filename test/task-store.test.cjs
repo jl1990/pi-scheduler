@@ -2,10 +2,11 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { mkdtemp, mkdir, readFile, readdir, rm, rmdir, utimes, writeFile } = require("node:fs/promises");
+const { mkdtemp, mkdir, readFile, readdir, rm, rmdir, stat, utimes, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { dirname, join, resolve } = require("node:path");
 const { spawn } = require("node:child_process");
+const { createRequire } = require("node:module");
 const { createTaskStore } = require("../extensions/scheduler/task-store.cjs");
 
 const sleep = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
@@ -333,33 +334,117 @@ test("the store reports every state it sees, except a read that a commit of this
 	assert.equal(commits.count, count + 1);
 });
 
-test("a command lock can be reclaimed after two unchanged heartbeats, and lost ownership aborts the owner", async (t) => {
+// Heartbeats and retries run when the test says so; file operations are real.
+async function commandLock(t) {
 	const dir = await mkdtemp(join(tmpdir(), "pi-scheduler-command-"));
 	t.after(() => rm(dir, { recursive: true, force: true }));
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const now = performance.now.bind(performance);
+	const time = { ahead: 0 };
+	t.mock.method(performance, "now", () => now() + time.ahead);
 	const stateFile = join(dir, "tasks.json");
 	const store = createTaskStore({ stateFile });
-	const controller = new AbortController();
-	const release = await store.tryLockCommand("id", controller);
-	const [name] = await readdir(dir);
-	const lock = join(dir, name);
-	await rmdir(lock);
-	await new Promise(resolve => setTimeout(resolve, 2500));
-	assert.equal(controller.signal.aborted, true);
+	const locked = async () => (await readdir(dir)).length > 0;
+	const settle = async (condition, message) => {
+		const deadline = now() + 5000;
+		while (!(await condition())) {
+			assert.ok(now() < deadline, message);
+			await new Promise(setImmediate);
+		}
+	};
+	const pause = async () => {
+		for (const end = now() + 50; now() < end;) await new Promise(setImmediate);
+	};
+	return { dir, stateFile, store, time, locked, settle, pause, lock: async () => join(dir, (await readdir(dir))[0]) };
+}
+
+test("a command lock can be reclaimed after two unchanged heartbeats", async (t) => {
+	const { dir, store, time, lock } = await commandLock(t);
+	const release = await store.tryLockCommand("id");
+	const path = await lock();
 	await release();
-	await mkdir(lock);
-	await utimes(lock, new Date(0), new Date(0));
-	const next = new AbortController();
-	assert.equal(await store.tryLockCommand("id", next), undefined);
+	await mkdir(path);
+	await utimes(path, new Date(0), new Date(0));
+	assert.equal(await store.tryLockCommand("id"), undefined);
 	// A removed task must not leave its old observation on a later retry.
-	const now = performance.now.bind(performance);
-	let ahead = 0;
-	t.mock.method(performance, "now", () => now() + ahead);
 	await store.read();
-	ahead += 4100;
-	assert.equal(await store.tryLockCommand("id", next), undefined);
-	ahead += 4100;
-	await (await store.tryLockCommand("id", next))();
-	assert.equal(next.signal.aborted, false);
+	time.ahead += 4100;
+	assert.equal(await store.tryLockCommand("id"), undefined);
+	time.ahead += 4100;
+	await (await store.tryLockCommand("id"))();
 	await rm(dir, { recursive: true });
-	await assert.rejects(store.tryLockCommand("id", next), { code: "ENOENT" });
+	await assert.rejects(store.tryLockCommand("id"), { code: "ENOENT" });
+});
+
+test("a command takes its lock again after the folder was replaced or out of reach", async (t) => {
+	const { dir, stateFile, store, locked, settle, pause, lock } = await commandLock(t);
+	const release = await store.tryLockCommand("id");
+	await rmdir(await lock());
+	t.mock.timers.tick(2000);
+	await settle(locked, "it takes a lock that disappeared again");
+	assert.equal(await createTaskStore({ stateFile }).tryLockCommand("id"), undefined);
+
+	await rm(dir, { recursive: true });
+	t.mock.timers.tick(2000);
+	await pause();
+	t.mock.timers.tick(1000);
+	await pause();
+	await mkdir(dir);
+	t.mock.timers.tick(1000);
+	await settle(locked, "it keeps trying until the folder is back");
+	await release();
+	assert.equal(await locked(), false);
+
+	const last = await store.tryLockCommand("id");
+	await rm(dir, { recursive: true });
+	t.mock.timers.tick(2000);
+	await pause();
+	await last();
+	await mkdir(dir);
+	t.mock.timers.tick(5000);
+	await pause();
+	assert.equal(await locked(), false, "a command that ended does not take its lock again");
+});
+
+test("a command waits for a lock that someone else changed, and takes it once nobody refreshes it", async (t) => {
+	const { store, time, settle, pause, lock } = await commandLock(t);
+	const release = await store.tryLockCommand("id");
+	const path = await lock();
+	const changedAt = async () => (await stat(path)).mtimeMs;
+	await utimes(path, new Date(1000), new Date(1000));
+	t.mock.timers.tick(2000);
+	await pause();
+	t.mock.timers.tick(1000);
+	await pause();
+	assert.equal(await changedAt(), 1000);
+	time.ahead += 4100;
+	t.mock.timers.tick(1000);
+	await settle(async () => (await changedAt().catch(() => 0)) > 1000, "it took the lock that nobody refreshed");
+	await release();
+});
+
+test("a command that ends while its lock is checked or taken again leaves no lock", async (t) => {
+	const { store, locked, settle, pause, lock } = await commandLock(t);
+	const fs = createRequire(require.resolve("proper-lockfile"))("graceful-fs");
+	// Lets the test act before the file operation goes on.
+	const interrupt = (name) => {
+		const original = fs[name];
+		let proceed;
+		const mock = t.mock.method(fs, name, (...args) => { proceed = () => original(...args); });
+		return { reached: () => proceed !== undefined, proceed: () => { mock.mock.restore(); proceed(); } };
+	};
+	for (const operation of ["stat", "mkdir"]) {
+		const release = await store.tryLockCommand("id");
+		if (operation === "mkdir") await rmdir(await lock());
+		const step = interrupt(operation);
+		t.mock.timers.tick(2000);
+		await settle(step.reached, `${operation} was reached`);
+		const released = release();
+		await pause();
+		step.proceed();
+		await released;
+		assert.equal(await locked(), false, operation);
+		await pause();
+		assert.equal(await locked(), false, operation);
+	}
 });
