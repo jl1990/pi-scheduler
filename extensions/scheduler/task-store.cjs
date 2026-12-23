@@ -13,7 +13,8 @@ const lockfileFs = createRequire(require.resolve("proper-lockfile"))("graceful-f
 const LOCK_UPDATE_MS = 2_000;
 const LOCK_STALE_MS = 10_000;
 const RETAKE_LOCK_MS = 1_000;
-const NOT_WRITABLE = ["EACCES", "EPERM", "EROFS"];
+const NOT_WRITABLE = ["EACCES", "EPERM", "EROFS", "ENOSPC", "EDQUOT"];
+const NOT_THERE = ["ENOENT", "ENOTDIR"];
 
 // proper-lockfile caches its mtime precision on the fs object with a non-configurable
 // property. Hosts may hand modules out through a Proxy whose reads do not reflect that
@@ -222,8 +223,9 @@ function createTaskStore(options) {
 					if (release) releases.push(release);
 					else busy = true;
 				} catch (error) {
-					if (!NOT_WRITABLE.includes(error.code) && error.code !== "ENOENT") throw error;
-					if (await guardExists(file)) throw error;
+					if (!NOT_WRITABLE.includes(error.code) && !NOT_THERE.includes(error.code)) throw error;
+					// A lock that cannot be removed is one that a crash left behind.
+					if (error.syscall !== "rmdir" && await guardExists(file)) throw error;
 				}
 			}
 			if (!busy && !releases.length) throw new Error("Cannot acquire an external command lock for " + stateFile);
@@ -245,7 +247,7 @@ function createTaskStore(options) {
 			await stat(file + ".lock");
 			return true;
 		} catch (error) {
-			if (error.code === "ENOENT") return false;
+			if (NOT_THERE.includes(error.code) || error.code === "EACCES") return false;
 			throw error;
 		}
 	}

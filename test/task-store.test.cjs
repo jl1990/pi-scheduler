@@ -2,7 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { mkdtemp, mkdir, readFile, readdir, rm, rmdir, stat, utimes, writeFile } = require("node:fs/promises");
+const { mkdtemp, mkdir, readFile, readdir, rm, rmdir, stat, symlink, utimes, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { dirname, join, resolve } = require("node:path");
 const { spawn } = require("node:child_process");
@@ -580,22 +580,71 @@ test("a guard in a newly read-only parent cannot be bypassed", async (t) => {
 	}
 });
 
-test("a fallback inside the state folder is skipped and a failed check releases the guard", async (t) => {
-	const { dir, store } = await commandLock(t);
+test("a temporary directory that cannot hold a lock does not stop commands", async (t) => {
+	const { dir, store, lock } = await commandLock(t);
 	const previous = process.env.TMPDIR;
 	t.after(() => {
 		if (previous === undefined) delete process.env.TMPDIR;
 		else process.env.TMPDIR = previous;
 	});
-	process.env.TMPDIR = join(dirname(dir), "broken");
+	const parent = dirname(dir);
+	process.env.TMPDIR = join(parent, "unusable");
 	await writeFile(process.env.TMPDIR, "");
-	await assert.rejects(store.tryLockCommand("id"), { code: "ENOTDIR" });
+	await (await store.tryLockCommand("id"))();
 	await rm(process.env.TMPDIR);
+	await mkdir(process.env.TMPDIR, { mode: 0 });
+	await (await store.tryLockCommand("id"))();
+
+	// Neither the parent nor the temporary directory: the home directory is next.
+	const home = process.env.HOME;
+	t.after(() => { process.env.HOME = home; });
+	process.env.HOME = join(parent, "home");
+	await mkdir(process.env.HOME);
+	const fs = createRequire(require.resolve("proper-lockfile"))("graceful-fs");
+	const original = fs.mkdir;
+	let code = "EROFS";
+	const mock = t.mock.method(fs, "mkdir", (file, callback) => [parent, process.env.TMPDIR].includes(dirname(file))
+		? callback(Object.assign(new Error(code), { code })) : original(file, callback));
+	for (code of ["EROFS", "ENOSPC"]) {
+		const release = await store.tryLockCommand("id");
+		assert.equal((await readdir(process.env.HOME)).length, 1);
+		assert.ok(await lock());
+		await release();
+	}
+	mock.mock.restore();
+	await rmdir(process.env.HOME);
+	await rmdir(process.env.TMPDIR);
+
+	// Any other error can hide a lock that is held.
+	await symlink("unusable", process.env.TMPDIR);
+	await assert.rejects(store.tryLockCommand("id"), { code: "ELOOP" });
+	await rm(process.env.TMPDIR);
+
 	await writeFile(join(dir, "nested"), "");
 	for (const tmp of [dir, join(dir, "nested")]) {
 		// Even a broken temporary path in the subtree being restored must be ignored.
 		process.env.TMPDIR = tmp;
 		await (await store.tryLockCommand("id"))();
 	}
-	assert.deepEqual(await readdir(dirname(dir)), ["state"]);
+	assert.deepEqual(await readdir(parent), ["state"]);
+});
+
+test("a lock left by a crash in a parent that became read-only does not stop the command for ever", async (t) => {
+	const { dir, store, time } = await commandLock(t);
+	const parent = dirname(dir);
+	const release = await store.tryLockCommand("id");
+	const guard = join(parent, (await readdir(parent)).find((name) => name.endsWith(".lock")));
+	await release();
+	await mkdir(guard);
+	const fs = createRequire(require.resolve("proper-lockfile"))("graceful-fs");
+	const original = fs.rmdir;
+	t.mock.method(fs, "rmdir", (file, callback) => file === guard
+		? callback(Object.assign(new Error("read-only"), { code: "EROFS", syscall: "rmdir" })) : original(file, callback));
+	assert.equal(await store.tryLockCommand("id"), undefined, "it may still be alive");
+	time.ahead += 10_100;
+	const taken = await store.tryLockCommand("id");
+	assert.ok(taken, "the command uses the next place");
+	assert.equal(await createTaskStore({ stateFile: join(dir, "tasks.json") }).tryLockCommand("id"), undefined);
+	await taken();
+	assert.deepEqual(await readdir(dir), []);
 });
