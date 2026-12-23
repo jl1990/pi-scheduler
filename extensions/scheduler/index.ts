@@ -33,6 +33,8 @@ const PROMPT_HOLD_MS = 30_000;
 const STARTUP_PROMPT_HOLD_MS = 3_000;
 // Longest time that a launch goes on after /reload, in case Pi never ends it.
 const RELOADED_LAUNCH_MS = 5 * 60_000;
+// More saves than others usually make between two refreshes.
+const MAX_SAVES_AT_ONCE = 10;
 // More than the time between two refreshes, which check the waiting tasks.
 const CLAIM_BEFORE_DEADLINE_MS = 3 * STATE_REFRESH_INTERVAL_MS;
 // The process that runs a command of a restored state claims it again on a refresh.
@@ -355,9 +357,10 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			&& (!seen?.identity || savedAt! >= restoredAt);
 		const restored = (older || recent) && identity && identity !== seen?.identity;
 		const holdUntil = restored ? performance.now() + RESTORED_HOLD_MS : seen?.holdUntil ?? 0;
-		// Consecutive writes from a slow clock must not renew the wait forever.
-		// A jump to another backup still needs the original high-water mark.
-		const highest = backdated && revision === seen.revision + 1 ? revision : Math.max(revision, seen?.highest ?? 0);
+		// Writes from a slow clock must not renew the wait forever. A longer jump,
+		// to another backup, still needs the original high-water mark.
+		const saved = revision - seen?.revision;
+		const highest = backdated && saved > 0 && saved < MAX_SAVES_AT_ONCE ? revision : Math.max(revision, seen?.highest ?? 0);
 		const latest = Math.max(savedAt || 0, seen?.latest ?? 0);
 		coordination.seenStates.set(STATE_FILE, { revision, highest, latest, identity, restoredAt, holdUntil });
 	}

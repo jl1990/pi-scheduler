@@ -455,8 +455,9 @@ test("a backup that replaces a new state file also counts as restored", async (t
 
 // The clocks of the disk, and of another computer that saves there, can differ.
 // Its first save after a restore can look like another one, but no later ones.
-for (const [when, first] of [["is saved", { revision: 101, ago: 0 }], ["was restored", { revision: 50, ago: 60_000 }]]) {
-	test(`commands do not wait again and again because of the date of what others save after a state ${when}`, async (t) => {
+// A task that runs saves twice, so a refresh can see more than one save at once.
+for (const [when, first] of [["is saved", { revision: 101, ago: 0 }], ["was restored", { revision: 50, ago: 60_000 }]]) for (const saves of [1, 2]) {
+	test(`commands do not wait again and again because of the date of what others save after a state ${when}: ${saves} at once`, async (t) => {
 		const time = monotonic();
 		const runs = [];
 		const shared = await sharedState(t, { revision: 99 });
@@ -466,10 +467,10 @@ for (const [when, first] of [["is saved", { revision: 101, ago: 0 }], ["was rest
 		await save(first.revision, first.ago);
 		await h.refresh();
 		time.offset += 11_000;
-		await save(first.revision + 1, first.ago + 8_000);
+		await save(first.revision + saves, first.ago + 8_000);
 		await h.refresh();
 		time.offset += 11_000;
-		await save(first.revision + 2, first.ago + 16_000, [makeTask({ action: "shell", command: "slow", scope: "global", due: -1000 })]);
+		await save(first.revision + 2 * saves, first.ago + 16_000, [makeTask({ action: "shell", command: "slow", scope: "global", due: -1000 })]);
 		await h.refresh();
 		await until(() => runs.length > 0, "run");
 	});
