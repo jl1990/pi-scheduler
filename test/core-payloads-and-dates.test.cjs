@@ -304,6 +304,28 @@ test("a part of the time that cannot be read is an error, not the start of the p
 	assert.equal(core.splitScheduleCommand("10:00 :: UTC standup", NOW).payload, "UTC standup");
 });
 
+test("an impossible date with spaces after a time is not a payload", () => {
+	for (const date of ["2027 02 30", "2027 2 30", "2027 11 31", "02 30 2027", "2 30 2027"]) for (const time of ["10:00", "10am", "tomorrow 10:00"]) {
+		assert.throws(() => core.splitScheduleCommand(`${time} ${date} pay rent`, NOW), /put '::' before the payload/, `${time} ${date}`);
+	}
+	assert.equal(core.splitScheduleCommand("10:00 2027 02 28 pay rent", NOW).schedule, "10:00 2027 02 28");
+	for (const payload of ["2027 02 plan", "2027 budget 30", "2000 45 30 items", "2027 13 1 codes", "12 45 2027 codes", "3 5 people", "1234 5 678 parts"]) {
+		assert.equal(core.splitScheduleCommand(`10:00 ${payload}`, NOW).payload, payload);
+	}
+});
+
+test("a time zone by its city is an error, as it is not read", () => {
+	for (const start of ["2027-12-25 10:00", "10:00", "tomorrow 5pm", "Dec 25 2027 10:00 AM"]) for (const zone of ["America/New_York", "Europe/Madrid", "europe/madrid,", "Etc/UTC", "America/Argentina/Salta"]) {
+		assert.throws(() => core.splitScheduleCommand(`${start} ${zone} call`, NOW), /put '::' before the payload/, `${start} ${zone}`);
+		assert.throws(() => core.parseWhen(`${start} ${zone}`, NOW), /Could not parse/, `${start} ${zone}`);
+	}
+	assert.equal(core.splitScheduleCommand("10:00 :: Europe/Madrid call", NOW).payload, "Europe/Madrid call");
+	for (const payload of ["Asia/Pacific sync", "US/EU call", "and/or decide", "src/index.ts review", "/usr/bin/true", "http://example.com/"]) {
+		assert.equal(core.splitScheduleCommand(`10:00 ${payload}`, NOW).payload, payload);
+	}
+	for (const start of ["5m", "tomorrow"]) assert.equal(core.splitScheduleCommand(`${start} Europe/Madrid office opens`, NOW).payload, "Europe/Madrid office opens");
+});
+
 test("a.m. and p.m. are read like AM and PM", () => {
 	const day = (date, hour, minute = 0) => new Date(NOW.getFullYear(), NOW.getMonth(), NOW.getDate() + date, hour, minute).getTime();
 	const next = (hour, minute = 0) => day(0, hour, minute) > NOW.getTime() ? day(0, hour, minute) : day(1, hour, minute);

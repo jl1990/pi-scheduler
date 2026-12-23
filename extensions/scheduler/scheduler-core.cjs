@@ -209,7 +209,9 @@ const ORDINAL = "\\d{1,2}(?:st|nd|rd|th)?";
 // Without spaces it is only a date with its year: "MAR-12" and "dec2bin" are not.
 const MONTH_DAY = `${MONTH}\\.? ${ORDINAL}|${MONTH}[-/.]?${ORDINAL}(?:,? |[-/.])\\d{4}|\\d{4}[-/. ]?${MONTH}[-/. ]?${ORDINAL}`;
 const DAY_MONTH = `${ORDINAL} (?:of )?${MONTH}(?![a-z])|${ORDINAL}[-/.]?${MONTH}(?:,? |[-/.])?\\d{4}`;
-const NUMERIC_DATE = "\\d{4}([-/.])\\d{1,2}\\1\\d{1,2}|\\d{1,2}([-/.])\\d{1,2}\\2\\d{4}|\\d{1,2}([-/])\\d{1,2}\\3\\d{2}";
+const SPACED_MONTH_DAY = "(?:0?[1-9]|1[0-2]) (?:0?[1-9]|[12]\\d|3[01])";
+const NUMERIC_DATE = `\\d{4} ${SPACED_MONTH_DAY}|${SPACED_MONTH_DAY} \\d{4}|`
+	+ "\\d{4}([-/.])\\d{1,2}\\1\\d{1,2}|\\d{1,2}([-/.])\\d{1,2}\\2\\d{4}|\\d{1,2}([-/])\\d{1,2}\\3\\d{2}";
 const LEADING_DATE = new RegExp(`^(?:on )?(?:${WEEKDAY},? )?(?:the )?(?:(?:${NUMERIC_DATE}|${MONTH_DAY})(?![\\d:])|${DAY_MONTH})`, "i");
 const LEADING_TIME = /^(?:at )?\d{1,2}(?::\d{2}|\s*[ap](?:m|\. ?m)\b)/i;
 
@@ -223,6 +225,16 @@ const ZONE_OFFSET = /(z|gmt|utc|[ecmp][sd]t|:\d{2}(?:\.\d+)?|[ap]m)\s*[+-](?:0?\
 // Only common zones, and in capitals when they can be a word ("est", "ist").
 const LEADING_AM_PM = /^([ap])(?:m|\. ?m)\b/i;
 const LEADING_ZONE = /^(?:[Uu][Tt][Cc]|[Gg][Mm][Tt]|[ECMP][SD]T|(?:CE|EE|WE)S?T|BST|IST|JST|KST|MSK|AK[SD]T|HST|AE[SD]T|AC[SD]T|AWST|NZ[SD]T)(?:[+-]\d{1,2}(?::?\d{2})?)?(?=[\s,;:]|$)|^[+-](?:\d:|(?:0\d|1[0-4]):?)[0-5]\d(?=[\s,;:]|$)/;
+
+// "10:00 Europe/Madrid call". Date.parse reads no such name.
+function startsWithZoneName(text) {
+	const [name] = /^[a-z_]+(?:\/[\w+-]+)+(?=[\s,;:]|$)/i.exec(text) ?? [];
+	try {
+		return Boolean(name && new Intl.DateTimeFormat("en", { timeZone: name }));
+	} catch {
+		return false;
+	}
+}
 
 // "22:00 2027-12-25 -05". No zone is 15 hours or more from UTC.
 const TRAILING_OFFSET = /((?::\d|[ap]m\b).*\s)[+-](?:0?\d|1[0-4])(?::?[0-5]\d)?$/i;
@@ -534,7 +546,7 @@ function splitScheduleCommand(args, nowValue = new Date()) {
 			// "10:00 am, call" and "17:00 PM review" run at the right time anyway.
 			const changesHour = meridiem && !/\d\s*[ap](?:m|\. ?m)\b/i.test(bestMatch.schedule)
 				&& (/p/i.test(meridiem) ? Number(hour) < 12 : Number(hour) === 12);
-			const unread = changesHour || (hasTime && LEADING_ZONE.test(start));
+			const unread = changesHour || (hasTime && (LEADING_ZONE.test(start) || startsWithZoneName(start)));
 			if (unread) {
 				throw new Error(`"${bestMatch.schedule}" is followed by ${start.split(" ")[0]}, which was not read as part of the time; put '::' before the payload, and write the time as in YYYY-MM-DD HH:MM`);
 			}
@@ -888,7 +900,8 @@ function parseWidgetPreference(env = {}) {
 	return undefined;
 }
 
-function latestMissedCronRun(task, now) {
+function latestMissedCronRun(task, nowValue) {
+	const now = asDate(nowValue);
 	const persistedNext = Date.parse(task.nextRun ?? task.dueAt ?? "");
 	if (!Number.isFinite(persistedNext) || persistedNext > now.getTime()) return undefined;
 
@@ -1493,6 +1506,7 @@ function formatTaskList(tasks, nowValue = new Date(), options = {}) {
 }
 
 module.exports = {
+	latestMissedCronRun,
 	findTask,
 	stepsToEnable,
 	VALID_ACTIONS,
