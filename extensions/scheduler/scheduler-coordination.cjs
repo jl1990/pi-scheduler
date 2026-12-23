@@ -110,4 +110,8 @@ function sentWakes(stateFile) {
 // Pi goes on preparing it during /reload, and the next instance has to wait too.
 const promptHolds = globalThis[Symbol.for("pi-scheduler.promptHolds")] ??= new WeakMap();
 
-module.exports = { liveAttempts, liveWakeOwners, promptHolds, sentWakes, createRefreshLoop, reconcileSnapshot, refreshSchedulerState, runInBackground, wasReplaced };
+// Until when Pi can still be starting its extensions, by session manager. A
+// /reload in the meantime ends before the launch does.
+const launches = globalThis[Symbol.for("pi-scheduler.launches")] ??= new WeakMap();
+
+module.exports = { launches, liveAttempts, liveWakeOwners, promptHolds, sentWakes, createRefreshLoop, reconcileSnapshot, refreshSchedulerState, runInBackground, wasReplaced };

@@ -95,7 +95,7 @@ function limitTimer() {
 		expire: () => armed.pop().callback(),
 		sandbox: {
 			setTimeout(callback, delay) {
-				if (delay !== 3_000 && !(delay > 10_000 && delay <= 30_000)) return setTimeout(callback, delay);
+				if (!(delay > 2_000 && delay <= 3_000) && !(delay > 10_000 && delay <= 30_000)) return setTimeout(callback, delay);
 				const handle = { callback, delay };
 				armed.push(handle);
 				return handle;
@@ -189,12 +189,12 @@ test("only the last input's limit counts", async (t) => {
 });
 
 // Pi sends the prompt of its command line some time after session_start.
-async function launched(t) {
+async function launched(t, sandbox = {}) {
 	const saved = makeTask({ action: "prompt", prompt: "saved wake", type: "interval" });
 	const overdue = makeTask({ action: "prompt", prompt: "overdue", due: -1000 });
 	const shared = await sharedState(t, { tasks: [interrupted(), saved, overdue], pendingWakes: [savedWake(saved)] });
 	const limit = limitTimer();
-	const h = await shared.open({ sandbox: limit.sandbox });
+	const h = await shared.open({ sandbox: { ...limit.sandbox, ...sandbox } });
 	await h.start("startup");
 	await until(async () => (await shared.read()).tasks[2].history?.length === 1, "overdue prompt ran");
 	await h.refresh();
@@ -214,7 +214,7 @@ test("wakes pending at launch wait for the prompt of Pi's command line", async (
 test("wakes pending at launch are sent after a short time when there is no prompt", async (t) => {
 	const { h, limit } = await launched(t);
 	const delays = () => limit.armed.map(({ delay }) => delay);
-	assert.deepEqual(delays(), [30_000], "other extensions may still be starting");
+	assert.deepEqual(delays(), [], "no limit, since other extensions may still be starting");
 	// Pi emits this once every extension has started.
 	const ready = () => h.events.resources_discover({ type: "resources_discover", cwd: h.context.cwd, reason: "startup" }, h.context);
 	await ready();
@@ -223,6 +223,117 @@ test("wakes pending at launch are sent after a short time when there is no promp
 	await until(() => h.turns().length === 1, "sent after the limit");
 	await ready();
 	assert.deepEqual(delays(), [], "only once");
+});
+
+test("a launch that takes long does not let a wake go before the prompt of the command line", async (t) => {
+	// Such as an extension that asks the user something while Pi starts.
+	const { h, limit } = await launched(t);
+	if (limit.armed.length > 0) limit.expire();
+	await sleep(20);
+	await h.refresh();
+	await sleep(20);
+	assert.deepEqual(h.turns(), []);
+	// Nor does a turn that another extension starts in the meantime.
+	await h.events.input({ type: "input", text: "from an extension", source: "extension" }, h.context);
+	await h.events.agent_start({}, h.context);
+	await h.events.agent_settled({}, h.context);
+	await sleep(20);
+	await h.refresh();
+	await sleep(20);
+	assert.deepEqual(h.turns(), []);
+	await h.events.resources_discover({ type: "resources_discover", cwd: h.context.cwd, reason: "startup" }, h.context);
+	assert.deepEqual(limit.armed.map(({ delay }) => delay), [3000]);
+	limit.expire();
+	await until(() => h.turns().length === 1, "sent after the launch");
+});
+
+test("the end of the launch does not shorten the hold of another extension's message", async (t) => {
+	const { h, limit } = await launched(t);
+	await h.events.input({ type: "input", text: "from an extension", source: "extension" }, h.context);
+	await h.events.resources_discover({ type: "resources_discover", cwd: h.context.cwd, reason: "startup" }, h.context);
+	assert.deepEqual(limit.armed.map(({ delay }) => delay), [30_000]);
+});
+
+const discover = (h, reason, context = h.context) => h.events.resources_discover({ type: "resources_discover", cwd: h.context.cwd, reason }, context);
+
+test("a /reload during the launch keeps wakes waiting for the end of the launch", async (t) => {
+	const { h, limit } = await launched(t);
+	await h.stop("reload");
+	await h.start("reload");
+	await discover(h, "reload");
+	// The turn of another extension's message ends no launch.
+	await h.events.input({ type: "input", text: "from an extension", source: "extension" }, h.context);
+	await h.events.agent_start({}, h.context);
+	await h.events.agent_settled({}, h.context);
+	await sleep(20);
+	await h.refresh();
+	await sleep(20);
+	assert.deepEqual(h.turns(), []);
+	await discover(h, "startup");
+	assert.deepEqual(limit.armed.map(({ delay }) => delay), [3000]);
+	limit.expire();
+	await until(() => h.turns().length === 1, "sent after the launch");
+});
+
+test("a launch that ends in the middle of a /reload still leaves time for the prompt", async (t) => {
+	const { h, limit } = await launched(t);
+	await h.stop("reload");
+	// Pi makes the context of the old instance unusable.
+	await discover(h, "startup", { get sessionManager() { throw new Error("stale"); } });
+	await h.start("reload");
+	const [{ delay }] = limit.armed;
+	assert.ok(delay > 2000 && delay <= 3000, String(delay));
+	limit.expire();
+	await until(() => h.turns().length === 1, "sent after the limit");
+});
+
+test("a launch that ends in the middle of a /reload does not shorten the hold of a message", async (t) => {
+	const { h, limit } = await launched(t);
+	await h.events.input({ type: "input", text: "from an extension", source: "extension" }, h.context);
+	await h.stop("reload");
+	await discover(h, "startup");
+	await h.start("reload");
+	const [{ delay }] = limit.armed;
+	assert.ok(delay > 20_000 && delay <= 30_000, String(delay));
+});
+
+test("the end of a launch can reach the instance of a /reload before it starts", async (t) => {
+	const shared = await sharedState(t, { tasks: [makeTask({ action: "prompt", prompt: "overdue", due: -1000 })] });
+	const h = await shared.open();
+	await h.start("startup");
+	await h.stop("reload");
+	const limit = limitTimer();
+	const next = await shared.open({ sandbox: limit.sandbox });
+	next.context.sessionManager = h.context.sessionManager;
+	await discover(next, "startup");
+	await next.start("reload");
+	const [{ delay }] = limit.armed;
+	assert.ok(delay > 2000 && delay <= 3000, String(delay));
+});
+
+test("a launch that never ends after a /reload does not hold wakes forever", async (t) => {
+	let ahead = 0;
+	const { h } = await launched(t, { Date: class extends Date { constructor(...args) { super(...(args.length ? args : [Date.now() + ahead])); } static now() { return Date.now() + ahead; } } });
+	await h.stop("reload");
+	await h.start("reload");
+	await h.refresh();
+	await sleep(20);
+	assert.deepEqual(h.turns(), []);
+	ahead = 6 * 60_000;
+	await h.refresh();
+	await until(() => h.turns().length === 1, "sent after the limit");
+});
+
+test("the user's text for the turn of an extension's message does not end the launch", async (t) => {
+	const { h } = await launched(t);
+	h.context.isIdle = () => false;
+	await h.events.input({ type: "input", text: "steer", source: "interactive", streamingBehavior: "steer" }, h.context);
+	h.context.isIdle = () => true;
+	await h.events.agent_settled({}, h.context);
+	await sleep(20);
+	await h.refresh();
+	await sleep(20);
+	assert.deepEqual(h.turns(), []);
 });
 
 test("the end of the launch does not shorten the hold of a prompt, and holds nothing without a launch", async (t) => {

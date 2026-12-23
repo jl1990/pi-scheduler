@@ -904,7 +904,7 @@ test("a refresh from a context Pi has already invalidated is a no-op", async () 
 	} finally { await x.h.close(); }
 });
 
-test("a shell command is not started when the freshest snapshot no longer shows this attempt as owner", async () => {
+test("a shell command is not started when the state no longer lists its attempt", async () => {
 	let ran = 0;
 	const x = await runtime({
 		tasks: [makeTask({ action: "shell", command: "check", due: -1000 })],
@@ -912,12 +912,18 @@ test("a shell command is not started when the freshest snapshot no longer shows 
 	});
 	try {
 		await x.h.start();
-		x.staleRevisions = true;
+		const before = await x.h.tasks();
+		x.hook = {
+			at: x.txCount + 1,
+			// A backup is restored right after the claim, and a refresh reads it.
+			after: async () => {
+				await x.edit((state) => { state.tasks = before; });
+				await x.intervals.findLast((interval) => interval.delay === 5000).callback();
+			},
+		};
 		await x.fire(x.live()[0]);
 		assert.equal(ran, 0);
-		const [task] = await x.h.tasks();
-		assert.equal(task.runOwner, undefined);
-		assert.notEqual(task.status, "running");
+		assert.equal((await x.h.tasks())[0].status, "pending");
 	} finally { await x.h.close(); }
 });
 

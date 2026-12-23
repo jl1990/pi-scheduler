@@ -237,3 +237,83 @@ test("the history shows why Pi refused a wake", () => {
 	task.history = [{ attemptId: "a", completedAt: NOW.toISOString(), durationMs: 1, outcome: { status: "success", exitCode: 0 }, wakeDisposition: "failed", wakeError: "Pi refused:\n boom" }];
 	assert.match(core.formatTaskList([task], NOW, { includeHistory: true }), /wake=failed \(Pi refused: boom\)$/m);
 });
+
+test("the day that is scheduled is the one that was written, or the date is refused", () => {
+	const now = new Date(2026, 11, 23, 12);
+	const schedule = (text) => core.createScheduledTask({ action: "notify", message: "x", schedule: core.splitScheduleCommand(text, now).schedule, scope: "global", cwd: "/" }, now);
+	for (const text of [
+		"2027-02 30 10:00 :: pay rent", "2027-02 10:00 30 :: pay rent", "10:00 2027-02 30 :: pay rent", "2027-02, 30 :: pay rent",
+		"2027-02 30 10:00Z :: pay rent", "2027-02 30 10:00 GMT+1 :: pay rent", "2027-04 31 :: pay rent", "2027-02 0 :: pay rent",
+		"2027-02 30 pay rent", "2027-02 30 10:00 pay rent", "2027-02 28 5 :: pay rent",
+		// Date.parse reads the number after the sign as a time zone, and the second year as February 30.
+		"10:00 Sept.-5 2027 :: pay rent", "10:00 2027-Sept.-5 :: pay rent", "10:00 GMT Sept.-5 2027 :: pay rent", "Feb 2027 0030 :: pay rent", "10:00 2027 Sept.-0030 :: pay rent",
+	]) assert.throws(() => schedule(text), /not a day that exists|Could not parse/, text);
+	for (const [text, ...expected] of [
+		["2027-02 28 10:00 :: pay rent", 2027, 1, 28, 10], ["2027-02 10:00 :: pay rent", 2027, 1, 1, 10], ["2027-02 28 :: pay rent", 2027, 1, 28],
+		["2027-02 28 pay rent", 2027, 1, 28], ["2027-12-25T24:00 :: pay rent", 2027, 11, 26], ["10:00 2027-12-25 :: pay rent", 2027, 11, 25, 10],
+		["10:00 Sept 5 2027 :: pay rent", 2027, 8, 5, 10], ["Sat Dec 25 2027 9:00 PM :: pay rent", 2027, 11, 25, 21],
+		["10:00 12-25-2027 pm :: pay rent", 2027, 11, 25, 22], ["10:00 12-25-2027 pm pay rent", 2027, 11, 25, 22], ["10:00 Dec 25 2027 pm pay rent", 2027, 11, 25, 22],
+	]) assert.equal(schedule(text).dueAt, new Date(...expected).toISOString(), text);
+	for (const [text, expected] of [
+		["2027-02 28 23:30Z :: pay rent", "2027-02-28T23:30:00.000Z"], ["2027-05-29 GMT :: pay rent", "2027-05-29T00:00:00.000Z"], ["2027-12-25T23:30:00-05:00 :: pay rent", "2027-12-26T04:30:00.000Z"],
+		["Sat Dec 25 2027 00:30:00 GMT+0900 (Japan Standard Time) :: pay rent", "2027-12-24T15:30:00.000Z"], ["Dec 25 2027 11:00 pm EST :: pay rent", "2027-12-26T04:00:00.000Z"],
+	]) assert.equal(schedule(text).dueAt, expected, text);
+});
+
+test("an hour after a month is not taken for its day", () => {
+	for (const text of ["Dec 2027 5 PM pay rent", "2027-12 5 PM pay rent", "2027-12 05 am pay rent"]) {
+		assert.throws(() => core.splitScheduleCommand(text, NOW), /is followed by the time \d+ [ap]m; put '::' before the payload/i, text);
+	}
+	for (const [text, schedule] of [["Dec 2027 25 PM review", "Dec 2027 25"], ["Dec 2027 5 PMs meet", "Dec 2027 5"], ["Feb 2027 PM review", "Feb 2027"], ["2027-12-05 PM review", "2027-12-05"]]) {
+		assert.equal(core.splitScheduleCommand(text, NOW).schedule, schedule, text);
+	}
+	const when = (schedule) => core.createScheduledTask({ action: "notify", message: "x", schedule, scope: "global", cwd: "/" }, NOW).dueAt;
+	assert.throws(() => when("10:00 GMT Sept.-5 2027"), /Could not parse/);
+	assert.equal(core.splitScheduleCommand("2027/12/25 Z -0500 pay", NOW).schedule, "2027/12/25 Z -0500");
+	assert.equal(when("2027/12/25 Z -0500"), "2027-12-25T05:00:00.000Z");
+});
+
+test("a date with a zone and no time is accepted wherever the computer is", (t) => {
+	const zone = process.env.TZ;
+	t.after(() => { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; });
+	for (const TZ of ["America/New_York", "UTC", "Asia/Kolkata"]) {
+		process.env.TZ = TZ;
+		for (const schedule of ["2027-05-29 GMT", "May 29 2027 GMT", "2027-05-29T00:00Z"]) {
+			assert.equal(core.createScheduledTask({ action: "notify", message: "x", schedule, scope: "global", cwd: "/" }, NOW).dueAt, "2027-05-29T00:00:00.000Z", `${schedule} ${TZ}`);
+		}
+	}
+});
+
+test("PM after the date belongs to the time in front of it", () => {
+	for (const date of ["2027 Dec 25", "2027-Dec-25", "Dec 2027 25", "2027-12 25", "2027-12-25", "2027/12/25", "12/25/27", "Dec 25 27"]) {
+		const { schedule, payload } = core.splitScheduleCommand(`10:00 ${date} PM sync`, NOW);
+		assert.equal(payload, "sync", date);
+		assert.equal(core.createScheduledTask({ action: "notify", message: "x", schedule, scope: "global", cwd: "/" }, NOW).dueAt, new Date(2027, 11, 25, 22).toISOString(), date);
+	}
+});
+
+test("a part of the time that cannot be read is an error, not the start of the payload", () => {
+	for (const text of [
+		"2027-12-25 5 p.m. call mom", "Dec 2027 5 p.m. sync", "Dec 2027 5 p. m. sync", "10:00 p.m., sync", "tomorrow 5 PM, sync", "2027-12-25T12:30 a.m. sync",
+		"2027-12-25T10:00 PM pay rent", "2027-12-25T10:00 EST pay rent", "10:00 UTC standup", "tomorrow 10:00 CET call", "10:00 utc+2 call", "10:00 +02:00 call", "2027-12-25 10:00 CEST pay rent",
+	]) assert.throws(() => core.splitScheduleCommand(text, NOW), /put '::' before the payload/, text);
+	for (const [text, schedule] of [
+		["17:00 PM review", "17:00"], ["Feb 2027 PM review", "Feb 2027"], ["5m PM review", "5m"], ["5m p.m. report", "5m"], ["5m UTC clock check", "5m"], ["tomorrow UTC rollout", "tomorrow"],
+		["10:00 utc-offset check", "10:00"], ["10:00 est ce que ca marche", "10:00"], ["10:00 -v flag", "10:00"], ["10:00 a.md review", "10:00"], ["10:00 am, call", "10:00"], ["12:30 pm, call", "12:30"], ["9:30 pm PM review", "9:30 pm"], ["9:30 p.m. PM review", "9:30 p.m."], ["17:00 p.m. review", "17:00"], ["2027-12-25 10:00 GMT pay rent", "2027-12-25 10:00 GMT"],
+	]) assert.equal(core.splitScheduleCommand(text, NOW).schedule, schedule, text);
+	assert.equal(core.splitScheduleCommand("10:00 :: UTC standup", NOW).payload, "UTC standup");
+});
+
+test("a.m. and p.m. are read like AM and PM", () => {
+	const day = (date, hour, minute = 0) => new Date(NOW.getFullYear(), NOW.getMonth(), NOW.getDate() + date, hour, minute).getTime();
+	const next = (hour, minute = 0) => day(0, hour, minute) > NOW.getTime() ? day(0, hour, minute) : day(1, hour, minute);
+	for (const [text, payload, due] of [
+		["10:00 a.m. standup", "standup", next(10)], ["10:00 p.m. standup", "standup", next(22)], ["10:00p.m. standup", "standup", next(22)], ["12:30 A.M. backup", "backup", next(0, 30)],
+		["tomorrow 5 p.m. sync", "sync", day(1, 17)], ["at 9 p.m call", "call", next(21)], ["5:00 p. m. llamada", "llamada", next(17)],
+		["2027-12-25 5:00 p.m. call mom", "call mom", new Date(2027, 11, 25, 17).getTime()], ["10:00 2027-12-25 p.m. call mom", "call mom", new Date(2027, 11, 25, 22).getTime()], ["10:00 p.m. :: call", "call", next(22)],
+	]) {
+		const split = core.splitScheduleCommand(text, NOW);
+		assert.equal(split.payload, payload, text);
+		assert.equal(core.parseWhen(split.schedule, NOW).dueAtMs, due, text);
+	}
+});

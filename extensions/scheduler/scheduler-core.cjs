@@ -211,11 +211,18 @@ const MONTH_DAY = `${MONTH}\\.? ${ORDINAL}|${MONTH}[-/.]?${ORDINAL}(?:,? |[-/.])
 const DAY_MONTH = `${ORDINAL} (?:of )?${MONTH}(?![a-z])|${ORDINAL}[-/.]?${MONTH}(?:,? |[-/.])?\\d{4}`;
 const NUMERIC_DATE = "\\d{4}([-/.])\\d{1,2}\\1\\d{1,2}|\\d{1,2}([-/.])\\d{1,2}\\2\\d{4}|\\d{1,2}([-/])\\d{1,2}\\3\\d{2}";
 const LEADING_DATE = new RegExp(`^(?:on )?(?:${WEEKDAY},? )?(?:the )?(?:(?:${NUMERIC_DATE}|${MONTH_DAY})(?![\\d:])|${DAY_MONTH})`, "i");
-const LEADING_TIME = /^(?:at )?\d{1,2}(?::\d{2}|\s*[ap]m\b)/i;
+const LEADING_TIME = /^(?:at )?\d{1,2}(?::\d{2}|\s*[ap](?:m|\. ?m)\b)/i;
 
 // What a payload starts with when "9.30am::standup" or "at noon::lunch" was meant
 // as a time that cannot be read, not as part of a command like "cargo test foo::bar".
-const UNREAD_TIME = new RegExp(`^(?:\\S*::|\\d|[ap]\\.m\\b|(?:${WEEKDAY}|at|on|in|by|around|about|until|next|this|and|a|half|noon|midday|midnight|morning|afternoon|evening|night|tonight|sharp|am|pm)\\b)`, "i");
+const UNREAD_TIME = new RegExp(`^(?:\\S*::|\\d|[ap]\\. ?m\\b|(?:${WEEKDAY}|at|on|in|by|around|about|until|next|this|and|a|half|noon|midday|midnight|morning|afternoon|evening|night|tonight|sharp|am|pm)\\b)`, "i");
+
+const ZONE_OFFSET = /(z|gmt|utc|[ecmp][sd]t|:\d{2}(?:\.\d+)?|[ap]m)\s*[+-]\d{1,2}:?(?:\d{2})?(?!\d)/gi;
+
+// A payload that starts with a part of the time: "5 p.m. sync", "10:00 CET call".
+// Only common zones, and in capitals when they can be a word ("est", "ist").
+const LEADING_AM_PM = /^([ap])(?:m|\. ?m)\b/i;
+const LEADING_ZONE = /^(?:[Uu][Tt][Cc]|[Gg][Mm][Tt]|[ECMP][SD]T|(?:CE|EE|WE)S?T|BST|IST|JST|KST|MSK|AK[SD]T|HST|AE[SD]T|AC[SD]T|AWST|NZ[SD]T)(?:[+-]\d{1,2}(?::?\d{2})?)?(?=\s|$)|^[+-]\d{2}:?\d{2}(?=\s|$)/;
 
 // Year, month and day as written in a date that Date.parse accepts, or
 // undefined when the text is not only a date.
@@ -226,8 +233,9 @@ function writtenDate(input) {
 	if (text.includes("(") || !words.every((word) => DATE_WORD.test(word))) return undefined;
 	// Blank zone offsets and times, so that only the numbers of the date are left.
 	const date = text
-		.replace(/(gmt|utc|[ecmp][sd]t|:\d{2}(?:\.\d+)?|[ap]m)\s*[+-]\d{1,2}:?(?:\d{2})?(?!\d)/g, "$1")
-		.replace(/\d{1,2}(?::\d{2})+(?:\.\d+)?|\d{1,2}\s*(?=[ap]m)/g, " ");
+		.replace(ZONE_OFFSET, "$1")
+		// In "10:00 2027-12-25 PM" the number before PM is the day.
+		.replace(/:\d/.test(text) ? /\d{1,2}(?::\d{2})+(?:\.\d+)?/g : /(?<!\d)\d{1,2}\s*(?=[ap]m)/g, " ");
 	let written;
 	const month = MONTHS.findIndex((name) => words.some((word) => word.startsWith(name))) + 1;
 	const yearMonth = /(?<!\d)(\d{4})-(\d{1,2})(?![-/.\d])/.exec(date);
@@ -236,13 +244,13 @@ function writtenDate(input) {
 		// Date.parse reads "2027-12-25 May" as May 12, and "Dec 25 2027 March" as March 25.
 		const months = words.filter((word) => MONTHS.includes(word.slice(0, 3)));
 		if (numbers.length > 2 || yearMonth || months.length > 1) return undefined;
-		written = [numbers.find((number) => number.length === 4) ?? numbers[1], month, numbers.find((number) => number.length < 3) ?? 1];
+		written = [numbers.find((number) => number.length === 4) ?? numbers[1], month, numbers.find((number) => number.length < 3) ?? (numbers.length > 1 ? undefined : 1)];
 	} else {
 		const yearFirst = /(?<!\d)(\d{4})([-/.]|,? )(\d{1,2})\2(\d{1,2})(?!\d)/.exec(date);
 		const yearLast = /(?<!\d)(\d{1,2})([-/.]|,? )(\d{1,2})\2(\d{4}|(?<=[-/.])\d{2})(?!\d)/.exec(date);
 		if (yearFirst) written = [yearFirst[1], yearFirst[3], yearFirst[4]];
 		else if (yearLast) written = [yearLast[4], yearLast[1], yearLast[3]];
-		else if (yearMonth) written = [yearMonth[1], yearMonth[2], 1];
+		else if (yearMonth) written = [yearMonth[1], yearMonth[2], date.replace(yearMonth[0], " ").match(/\d+/)?.[0] ?? 1];
 		else return undefined;
 	}
 	const [year, ...rest] = written.map(Number);
@@ -258,7 +266,13 @@ function parseAbsoluteMs(text) {
 	// Outside ISO dates, Date.parse skips words it does not know and turns
 	// February 30 into March 2, so "issue 4521" would be the year 4521.
 	const date = writtenDate(input);
-	if (!date || Number.isNaN(localDateMs(...date))) return Number.NaN;
+	if (!date) return Number.NaN;
+	// It also reads "-5" after a time as a zone, even in "10:00 Sept.-5 2027". So
+	// without the zone, it must find the day that was written.
+	const local = input.replace(ZONE_OFFSET, "$1")
+		.replace(/(?<![a-z])(?:z|utc|gmt|[ecmp][sd]t)(?![a-z])/gi, " ").replace(/(?<!\d)24:00/, "00:00").trim()
+		.replace(/^\d{4}-\d{2}(?:-\d{2})?$/, "$& 00:00");
+	if (new Date(Date.parse(local)).setHours(0, 0, 0, 0) !== localDateMs(...date)) return Number.NaN;
 	return Date.parse(input);
 }
 
@@ -272,13 +286,15 @@ function parseWhen(text, nowValue = new Date()) {
 		return { dueAtMs: now.getTime() + durationMs, kind: "relative", normalized: input };
 	}
 
-	const clockMs = parseClockExpression(input, now);
+	// "a.m.", "p.m" and "p. m." mean AM and PM.
+	const readable = input.replace(/(?<![a-z.])([ap])\. ?m\b\.?/gi, "$1m");
+	const clockMs = parseClockExpression(readable, now);
 	if (clockMs !== null) {
 		if (clockMs <= now.getTime()) throw new Error(`Scheduled time is in the past: ${input}`);
 		return { dueAtMs: clockMs, kind: "clock", normalized: input };
 	}
 
-	const absoluteMs = parseAbsoluteMs(input);
+	const absoluteMs = parseAbsoluteMs(readable);
 	if (!Number.isNaN(absoluteMs)) {
 		if (absoluteMs <= now.getTime()) throw new Error(`Scheduled time is in the past: ${input}`);
 		return { dueAtMs: absoluteMs, kind: "absolute", normalized: input };
@@ -479,6 +495,18 @@ function splitScheduleCommand(args, nowValue = new Date()) {
 		const start = compactSpaces(bestMatch.payload);
 		if (separatorError && UNREAD_TIME.test(start)) throw separatorError;
 		const kind = type === "once" && parseWhen(bestMatch.schedule, nowValue).kind;
+		if (kind === "clock" || kind === "absolute") {
+			const hasTime = (kind === "clock" ? /\d/ : /:\d|\d\s*[ap]m\b/i).test(bestMatch.schedule);
+			const [, meridiem] = LEADING_AM_PM.exec(start) ?? [];
+			const [, hour] = /(?<!\d)(\d{1,2}):\d/.exec(bestMatch.schedule) ?? /^(?:tomorrow |today )?(?:at )?(\d{1,2})$/i.exec(bestMatch.schedule) ?? [];
+			// "10:00 am, call" and "17:00 PM review" run at the right time anyway.
+			const changesHour = meridiem && !/\d\s*[ap](?:m|\. ?m)\b/i.test(bestMatch.schedule)
+				&& (/p/i.test(meridiem) ? Number(hour) < 12 : Number(hour) === 12);
+			const unread = changesHour || (hasTime && LEADING_ZONE.test(start));
+			if (unread) {
+				throw new Error(`"${bestMatch.schedule}" is followed by ${start.split(" ")[0]}, which was not read as part of the time; put '::' before the payload, and write the time as in YYYY-MM-DD HH:MM`);
+			}
+		}
 		// "10:00 Dec 25 pay rent" would otherwise fire at the next 10:00.
 		const [date] = LEADING_DATE.exec(start) ?? [];
 		if (kind === "clock" && date) {
@@ -499,9 +527,11 @@ function splitScheduleCommand(args, nowValue = new Date()) {
 			}
 		}
 		// "2027-12-25 at 10:00 pay rent" would otherwise fire at midnight.
-		const [time] = LEADING_TIME.exec(start) ?? [];
+		// In "Dec 2027 5 PM pay rent" the hour would otherwise be the day.
+		const [hour] = (LEADING_AM_PM.test(start) && / (?:0?[1-9]|1[0-2])$/.exec(bestMatch.schedule)) || [];
+		const [time] = hour ? [`${hour.trim()} ${words[0]}`] : LEADING_TIME.exec(start) ?? [];
 		if (kind === "absolute" && time && !/:\d|\d\s*[ap]m\b/i.test(bestMatch.schedule)) {
-			throw new Error(`The date "${bestMatch.schedule}" is followed by the time ${time}; put '::' before the payload, and write the time as in YYYY-MM-DD HH:MM`);
+			throw new Error(`The date "${hour ? bestMatch.schedule.slice(0, -hour.length) : bestMatch.schedule}" is followed by the time ${time}; put '::' before the payload, and write the time as in YYYY-MM-DD HH:MM`);
 		}
 		return bestMatch;
 	}

@@ -612,3 +612,33 @@ test("a read from before the claim that arrives late does not hide a later remov
 	assert.equal(run.stopped, true);
 	await first.settle();
 });
+
+test("a command starts although memory still shows the state from before its claim", async (t) => {
+	const shared = await sharedState(t, { revision: 40, tasks: [makeTask({ ...SHELL, due: 300 })] });
+	const run = command();
+	const hooks = {};
+	const h = await shared.open({ exec: run.exec, hooks });
+	await h.start();
+	await shared.write({ ...await shared.read(), revision: 3 });
+	// The refresh reads the restored file before the claim. The claim then reads it
+	// again, but the refresh installs its older state in the meantime.
+	const reads = [];
+	hooks.read = async (store) => {
+		const snapshot = await store.read();
+		const gate = deferred();
+		reads.push({ revision: snapshot.revision, release: gate.resolve });
+		await gate.promise;
+		return snapshot;
+	};
+	const refreshed = h.refresh();
+	await until(() => reads.length === 2, "the claim reads the file again");
+	delete hooks.read;
+	assert.deepEqual(reads.map(({ revision }) => revision), [3, 4]);
+	reads[0].release();
+	await refreshed;
+	reads[1].release();
+	await until(() => run.started, "command started");
+	run.finish();
+	await h.settle();
+	assert.equal((await shared.read()).tasks[0].history[0].outcome.status, "success");
+});
