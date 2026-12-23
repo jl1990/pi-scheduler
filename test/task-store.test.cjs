@@ -2,11 +2,13 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { mkdtemp, mkdir, readFile, rm, utimes, writeFile } = require("node:fs/promises");
+const { mkdtemp, mkdir, readFile, rm, rmdir, utimes, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { dirname, join, resolve } = require("node:path");
 const { spawn } = require("node:child_process");
 const { createTaskStore } = require("../extensions/scheduler/task-store.cjs");
+
+const sleep = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 
 function runNode(script, args) {
 	return new Promise((resolvePromise, reject) => {
@@ -150,18 +152,63 @@ for (const scenario of ["removed", "replaced", "during-read", "during-write"]) {
 	});
 }
 
-test("stale lock owned by a dead process is recovered", async (t) => {
+// A lock that looks as old as it does after the computer slept for an hour.
+async function oldLock(t) {
 	const dir = await mkdtemp(join(tmpdir(), "pi-scheduler-stale-"));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const stateFile = join(dir, "tasks.json");
 	const lockDir = `${stateFile}.lock`;
-	await mkdir(lockDir, { recursive: true });
-	const staleTime = new Date(Date.now() - 30_000);
-	await utimes(lockDir, staleTime, staleTime);
-
+	const age = (ms) => utimes(lockDir, new Date(Date.now() - ms), new Date(Date.now() - ms));
+	await mkdir(lockDir);
+	await age(3_600_000);
+	let awake = 0;
+	const now = performance.now.bind(performance);
+	t.mock.method(performance, "now", () => now() + awake);
 	const store = createTaskStore({ stateFile, sanitize: (tasks) => tasks });
-	await store.transact((tasks) => tasks.push({ id: "recovered" }));
-	assert.deepEqual((await store.read()).tasks, [{ id: "recovered" }]);
+	let done = false;
+	const saved = store.transact((tasks) => tasks.push({ id: "saved" })).then(() => { done = true; });
+	return {
+		age, lockDir, saved, store,
+		after: async (ms) => {
+			awake += ms;
+			await sleep(300);
+			return done;
+		},
+	};
+}
+
+test("the lock of a dead process is taken once it has not changed for two heartbeats", async (t) => {
+	const { after, saved, store } = await oldLock(t);
+	assert.equal(await after(0), false);
+	assert.equal(await after(3_000), false);
+	assert.equal(await after(1_000), true);
+	await saved;
+	assert.deepEqual((await store.read()).tasks, [{ id: "saved" }]);
+});
+
+test("a transaction longer than a heartbeat keeps its lock", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "pi-scheduler-long-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const store = createTaskStore({ stateFile: join(dir, "tasks.json"), sanitize: (tasks) => tasks });
+	await store.transact(async (tasks) => {
+		tasks.push({ id: "saved" });
+		await sleep(2_500);
+	});
+	assert.deepEqual((await store.read()).tasks, [{ id: "saved" }]);
+});
+
+test("a lock is not taken from a live process because the computer slept", async (t) => {
+	const { after, age, lockDir, saved, store } = await oldLock(t);
+	assert.equal(await after(0), false);
+	// A heartbeat, and another sleep.
+	await age(1_800_000);
+	assert.equal(await after(3_900), false);
+	await age(0);
+	assert.equal(await after(3_900), false);
+	assert.deepEqual((await store.read()).tasks, []);
+	await rmdir(lockDir);
+	await saved;
+	assert.deepEqual((await store.read()).tasks, [{ id: "saved" }]);
 });
 
 test("locking survives a host that exposes fs modules through a lazy Proxy", async (t) => {

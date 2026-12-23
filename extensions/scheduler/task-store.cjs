@@ -9,13 +9,31 @@ const lockfile = require("proper-lockfile");
 // The fs implementation proper-lockfile would use by default.
 const lockfileFs = createRequire(require.resolve("proper-lockfile"))("graceful-fs");
 
+const LOCK_UPDATE_MS = 2_000;
+
 // proper-lockfile caches its mtime precision on the fs object with a non-configurable
 // property. Hosts may hand modules out through a Proxy whose reads do not reflect that
 // write, which breaks a Proxy invariant inside an fs callback and kills the process.
 // Give the library a plain object we own so its cache lands somewhere ordinary.
 function createLockFs(base) {
 	const methods = ["mkdir", "realpath", "rmdir", "rmdirSync", "stat", "utimes"];
-	return Object.fromEntries(methods.map((name) => [name, (...args) => base[name](...args)]));
+	let acquired = false;
+	let seen;
+	return {
+		...Object.fromEntries(methods.map((name) => [name, (...args) => base[name](...args)])),
+		mkdir: (path, callback) => base.mkdir(path, (error) => {
+			acquired = !error;
+			callback(error);
+		}),
+		// After the computer slept, the lock of a live process looks as old as that of
+		// a dead one. A live process refreshes it, so only take one that stays the same.
+		stat: (path, callback) => base.stat(path, (error, stat) => {
+			if (error || acquired) return callback(error, stat);
+			const now = performance.now();
+			if (seen?.mtimeMs !== stat.mtimeMs) seen = { mtimeMs: stat.mtimeMs, at: now };
+			callback(null, now - seen.at < 2 * LOCK_UPDATE_MS ? { mtime: new Date() } : stat);
+		}),
+	};
 }
 
 /* node:coverage disable */
@@ -47,7 +65,7 @@ async function withFileLock(file, fn) {
 		// Record ownership loss instead of throwing out of the timer into Pi.
 		onCompromised: (error) => { compromised = error; },
 		stale: 10_000,
-		update: 2_000,
+		update: LOCK_UPDATE_MS,
 		retries: { retries: 100, minTimeout: 10, maxTimeout: 100, randomize: true },
 	});
 	const assertLock = () => {
