@@ -459,7 +459,10 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		if (!task || !isTurnBlocked(ctx)) return false;
 		if (task.action !== "prompt" && !(task.action === "message" && task.triggerTurn !== false)) return false;
 		if (task.expiresAt && Date.parse(task.expiresAt) - Date.now() < CLAIM_BEFORE_DEADLINE_MS) return false;
-		return task.type !== "cron" || (catchUp.windowHours > 0 && catchUp.maxFire > 0);
+		if (task.type !== "cron") return true;
+		// NaN once another Pi has run it.
+		const missedAt = Number(core.latestMissedCronRun(task, new Date()));
+		return catchUp.maxFire > 0 && missedAt + catchUp.windowHours * 3_600_000 - Date.now() >= CLAIM_BEFORE_DEADLINE_MS;
 	}
 
 	async function waitToStartTurn(taskId: string, ctx: ExtensionContext, generation: number): Promise<void> {
@@ -704,8 +707,14 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	}
 
 	// Timers do not count the time a machine sleeps or a change of its clock, so
-	// the refresh also looks for tasks that are overdue.
+	// the refresh also looks for tasks that are overdue or past their deadline.
 	function rearmOverdueTasks(ctx: ExtensionContext, generation: number): void {
+		// The timer of one ends all of them.
+		const expired = tasks.find((task) => task.status === "pending" && !core.canClaimTask(task, new Date()) && taskBelongsToSession(task, ctx));
+		if (expired) {
+			clearHandle(expired.id);
+			scheduleExpiry(expired, ctx, generation);
+		}
 		for (const task of core.dueTasks(tasks, new Date())) {
 			if (task.type === "cron" || task.runOwner || isFiring(task.id) || !taskRunsHere(task, ctx)) continue;
 			scheduleTaskHandle(task, ctx, generation);

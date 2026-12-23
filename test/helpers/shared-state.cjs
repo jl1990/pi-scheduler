@@ -23,6 +23,12 @@ function deferred() {
 	return { promise, resolve };
 }
 
+// The Date of a scheduler whose clock is ahead, as after the computer slept.
+const clock = (ahead) => class extends Date {
+	constructor(...args) { super(...(args.length ? args : [Date.now() + ahead()])); }
+	static now() { return Date.now() + ahead(); }
+};
+
 function makeTask({ due, ...input } = {}) {
 	const task = core.createScheduledTask({
 		action: "notify", message: "hi", type: "once", schedule: "1h", scope: "session", sessionFile: SESSION, cwd: ROOT, ...input,
@@ -100,4 +106,4 @@ async function sharedState(t, state = {}) {
 	return { file, read, write, open, store: createTaskStore({ stateFile: file, sanitize: core.sanitizeTasks }) };
 }
 
-module.exports = { ROOT, SESSION, DEAD_PID, deferred, makeTask, makeRunning, sharedState };
+module.exports = { ROOT, SESSION, DEAD_PID, deferred, clock, makeTask, makeRunning, sharedState };

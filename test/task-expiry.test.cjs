@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const core = require('../extensions/scheduler/scheduler-core.cjs');
 const {harness, until} = require('./helpers/runtime-harness.cjs');
+const {clock, makeTask, sharedState} = require('./helpers/shared-state.cjs');
 const NOW = new Date('2026-09-13T12:00:00Z');
 const make = (extra = {}) => core.createScheduledTask({action:'shell', type:'interval', schedule:'1m', command:'check', expiresIn:'1s', ...extra}, NOW, ()=>'task');
 
@@ -82,4 +83,27 @@ test('disabled task still reaches expired state without executing', async () => 
     await until(async()=> (await h.tasks())[0]?.status==='expired','disabled deadline');
     assert.equal(calls,0);
   } finally {await h.close();}
+});
+
+test('tasks whose deadline passed while the computer slept expire on the next refresh, with one write', async (t) => {
+  let ahead = 0;
+  const HOUR = 3_600_000;
+  const tasks = [['once', HOUR], ['once', 5 * HOUR], ['interval', HOUR]].map(([type, due]) => makeTask({type, due, expiresIn: '2h'}));
+  tasks.push(makeTask({due: 6 * HOUR}), makeTask({due: HOUR, expiresIn: '2h', enabled: false}));
+  // Neither of these keeps the others from expiring.
+  tasks.unshift({...makeTask({expiresIn: '2h'}), status: 'fired'}, makeTask({due: HOUR, expiresIn: '2h', sessionFile: '/other.jsonl'}));
+  const shared = await sharedState(t, {tasks});
+  const h = await shared.open({sandbox: {Date: clock(() => ahead)}});
+  await h.start();
+  const before = (await shared.read()).revision;
+  ahead = 3 * HOUR;
+  await h.refresh();
+  const statuses = async () => (await shared.read()).tasks.map((task) => task.status);
+  await until(async () => (await statuses())[2] === 'expired', 'expired');
+  assert.deepEqual(await statuses(), ['fired', 'pending', 'expired', 'expired', 'expired', 'pending', 'expired']);
+  await h.refresh();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const { revision, tasks: after } = await shared.read();
+  assert.equal(revision, before + 1);
+  assert.ok(after.every((task) => !task.history?.length));
 });

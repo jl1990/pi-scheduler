@@ -7,7 +7,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const core = require("../extensions/scheduler/scheduler-core.cjs");
 const { until } = require("./helpers/runtime-harness.cjs");
-const { DEAD_PID, SESSION, makeTask, makeRunning, sharedState } = require("./helpers/shared-state.cjs");
+const { DEAD_PID, SESSION, clock, makeTask, makeRunning, sharedState } = require("./helpers/shared-state.cjs");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const disposition = (task) => task.history?.at(-1)?.wakeDisposition;
@@ -579,7 +579,7 @@ test("a task that waits runs once its deadline comes near", async (t) => {
 	const task = makeTask({ action: "prompt", prompt: "overdue", due: -1000 });
 	task.expiresAt = new Date(Date.now() + 60_000).toISOString();
 	const shared = await sharedState(t, { tasks: [task] });
-	const h = await shared.open({ sandbox: { Date: class extends Date { constructor(...args) { super(...(args.length ? args : [Date.now() + ahead])); } static now() { return Date.now() + ahead; } } } });
+	const h = await shared.open({ sandbox: { Date: clock(() => ahead) } });
 	await h.start("startup");
 	await sleep(30);
 	await h.refresh();
@@ -589,6 +589,23 @@ test("a task that waits runs once its deadline comes near", async (t) => {
 	await h.refresh();
 	await until(async () => disposition((await shared.read()).tasks[0]) === "pending", "claimed, and its wake waits");
 	assert.deepEqual(h.turns(), []);
+});
+
+test("a missed cron prompt does not wait until its catch-up window has closed", async (t) => {
+	for (const [name, missed, later] of [["nearly over", 3_598_000, 0], ["over during the wait", 3_570_000, 20_000]]) await t.test(name, async (t) => {
+		let ahead = 0;
+		const task = cron({ ...overduePrompt, schedule: "0 0 1 1 *", due: -missed });
+		const shared = await sharedState(t, { tasks: [task] });
+		const { sandbox } = limitTimer();
+		const h = await shared.open({ env: { PI_SCHEDULER_CATCHUP_WINDOW_H: "1" }, sandbox: { ...sandbox, Date: clock(() => ahead) } });
+		await h.start("startup");
+		await sleep(30);
+		if (later) assertUnclaimed((await shared.read()).tasks[0]);
+		ahead = later;
+		await h.refresh();
+		await until(async () => disposition((await shared.read()).tasks[0]) === "pending", "claimed, and its wake waits");
+		assert.deepEqual(h.turns(), []);
+	});
 });
 
 test("a cron prompt that nothing could catch up later does not wait to be claimed", async (t) => {
