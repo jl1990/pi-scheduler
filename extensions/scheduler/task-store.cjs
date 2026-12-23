@@ -33,7 +33,9 @@ function createLockFs(base) {
 			if (error || acquired) return callback(error, stat);
 			const now = performance.now();
 			if (seen?.mtimeMs !== stat.mtimeMs) seen = { mtimeMs: stat.mtimeMs, at: now };
-			callback(null, now - seen.at < 2 * LOCK_UPDATE_MS ? { mtime: new Date() } : stat);
+			if (now - seen.at < 2 * LOCK_UPDATE_MS) return callback(null, { mtime: new Date() });
+			// The clock of its owner may have been ahead, so the date alone is not enough.
+			callback(null, now - seen.at < LOCK_STALE_MS ? stat : { mtime: new Date(0) });
 		}),
 	};
 }
@@ -189,7 +191,7 @@ function createTaskStore(options) {
 	// across refreshes so a dead owner's lock eventually becomes reclaimable.
 	async function tryLockCommand(id) {
 		const file = stateFile + ".run-" + identityOf(id);
-		let release, retaking, retry;
+		let release, retaking;
 		let ended = false;
 		const lock = (fs) => lockfile.lock(file, {
 			fs, realpath: false, retries: 0, stale: LOCK_STALE_MS, update: LOCK_UPDATE_MS,
@@ -205,8 +207,7 @@ function createTaskStore(options) {
 			try {
 				release = await lock(fs);
 			} catch {
-				retry = setTimeout(() => { retaking = retake(fs); }, RETAKE_LOCK_MS);
-				retry.unref();
+				setTimeout(() => { retaking = retake(fs); }, RETAKE_LOCK_MS).unref();
 			}
 		};
 		const fs = contenders.get(id) ?? createLockFs(lockfileFs);
@@ -221,8 +222,8 @@ function createTaskStore(options) {
 		return async () => {
 			ended = true;
 			await retaking;
-			clearTimeout(retry);
-			await release?.();
+			// Nobody refreshes a lock that could not be removed, so it can be taken over.
+			await release?.().catch(ignoreCleanupError);
 		};
 	}
 

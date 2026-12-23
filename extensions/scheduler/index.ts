@@ -272,6 +272,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	let renderedWidget: string | undefined;
 	let widgetTick: ReturnType<typeof setInterval> | undefined;
 	let rescheduleAfterRefresh = false;
+	let announcedCatchUp = "";
 	const firing = new Set<string>();
 	const heldWakes: PendingWake[] = [];
 	const { unsavedWakes, startedWakes, unsavedOutcomes }: {
@@ -526,10 +527,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		return catchUp.maxFire > 0 && missedAt + catchUp.windowHours * 3_600_000 - Date.now() >= CLAIM_BEFORE_DEADLINE_MS;
 	}
 
-	async function waitToClaim(shouldWait: () => boolean): Promise<void> {
-		while (shouldWait()) {
-			await new Promise<void>((resolve) => { waitingTasks.push(resolve); });
-		}
+	function nextRecheck(): Promise<void> {
+		return new Promise((resolve) => { waitingTasks.push(resolve); });
 	}
 
 	function clearTimers(): void {
@@ -816,12 +815,15 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		if (isHeldAfterRestore()) overdue.sort((a: any, b: any) => Number(a.task.action === "shell") - Number(b.task.action === "shell"));
 		if (overdue.length === 0 || !isSessionActive(ctx, generation)) return;
 
-		if (ctx.hasUI) {
+		// One that finds its command still running is selected again on each refresh.
+		const announced = overdue.map(({ task, missedAt }: any) => `${task.id} ${missedAt.toISOString()}`).join();
+		if (ctx.hasUI && announced !== announcedCatchUp) {
 			ctx.ui.notify(
 				`Catching up ${overdue.length} missed cron task(s) (window ${limits.windowHours}h, limit ${limits.maxFire})`,
 				"info",
 			);
 		}
+		announcedCatchUp = announced;
 
 		limits.running = true;
 		try {
@@ -1322,7 +1324,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			fallbackCwd = ctx.cwd;
 			// Even repeated restores cannot postpone this attempt forever.
 			// The command lease still prevents overlap after the grace period.
-			const deadline = performance.now() + RESTORED_HOLD_MS;
+			let deadline = performance.now() + RESTORED_HOLD_MS;
 			const shouldWait = () => isSessionActive(ctx, generation)
 				&& mustWait(tasks.find((item) => item.id === taskId), ctx, deadline);
 			// Claim under the shared state lock. Other Pi processes may have armed the
@@ -1340,16 +1342,17 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				/* node:coverage ignore next */
 				const dueAt = Date.parse(claimOptions?.occurrence ?? persistedNextRun ?? "");
 				if (!Number.isFinite(dueAt) || dueAt > Date.now()) return undefined;
-				// The file can be replaced while a command runs. Its separate lease
-				// survives a restore and is held through the outcome transaction.
-				if (candidate.action === "shell") {
-					releaseCommand = await store.tryLockCommand(taskId);
-					if (!releaseCommand) throw COMMAND_BUSY;
-				}
 				const claimedAt = new Date();
 				if (!core.canClaimTask(candidate, claimedAt)) {
 					core.expireOverdueTasks([candidate], claimedAt);
 					return undefined;
+				}
+				// The file can be replaced while a command runs. Its separate lease
+				// survives a restore and is held through the outcome transaction.
+				// Nothing below may give up the claim, or the lock would stay.
+				if (candidate.action === "shell") {
+					releaseCommand = await store.tryLockCommand(taskId);
+					if (!releaseCommand) throw COMMAND_BUSY;
 				}
 				if (claimOptions?.occurrence) {
 					candidate.nextRun = claimOptions.occurrence;
@@ -1360,11 +1363,24 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				});
 				return { ...candidate, runOwner: { ...candidate.runOwner } };
 			});
+			let busy: boolean;
 			do {
-				await waitToClaim(shouldWait);
+				while (shouldWait()) await nextRecheck();
 				if (!isSessionActive(ctx, generation)) return false;
-				task = await claim();
-			} while (!task && shouldWait());
+				busy = false;
+				try {
+					task = await claim();
+				} catch (error) {
+					if (error !== COMMAND_BUSY) throw error;
+					busy = true;
+					// The next refresh catches up a missed cron run again. Any other
+					// task waits here, because a cron timer only looks ahead.
+					if (claimOptions || !isSessionActive(ctx, generation)) return false;
+					await nextRecheck();
+					// The lock can disappear in a restore, so its owner needs the time again.
+					deadline = performance.now() + RESTORED_HOLD_MS;
+				}
+			} while (busy || (!task && shouldWait()));
 			if (!task) return false;
 			attempt.claim = task;
 
@@ -1500,7 +1516,6 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			// If even failure persistence fails, the background boundary will
 			// request a retry on the next refresh rather than rearm at delay zero.
 			rescheduleImmediately = false;
-			if (error === COMMAND_BUSY) return false;
 			let failedTask: ScheduledTask | undefined;
 			await transactTasks((current) => {
 				const persisted = current.find((candidate) => candidate.id === taskId);
@@ -1512,6 +1527,11 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				core.markScheduledTaskFailed(current, persisted.id, new Date(), error, { superseded });
 				if (publishFailure) failedTask = { ...persisted };
 			});
+			if (!task) {
+				// The claim would only fail again at once, so report it and wait for a refresh.
+				await runInBackground(() => { throw error; }, ctx, generation, `Scheduled task ${taskId} failed`);
+				return false;
+			}
 			rescheduleImmediately = true;
 			if (failedTask && isSessionActive(ctx, generation)) {
 				const message = `Scheduled task ${taskId} failed: ${error?.message ?? String(error)}`;
@@ -1519,15 +1539,12 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				recordMessage(`⚠️ ${message}`, { task: failedTask, error: error?.message ?? String(error) });
 			}
 		} finally {
-			try {
-				await releaseCommand?.();
-			} finally {
-				firing.delete(taskId);
-				// If the outcome could not be saved, normal interrupted-run recovery
-				// clears the attempt once storage becomes available.
-				coordination.liveAttempts.delete(attemptId);
-				if (activeCtx && rescheduleImmediately) rescheduleAll(sessionGeneration);
-			}
+			await releaseCommand?.();
+			firing.delete(taskId);
+			// If the outcome could not be saved, normal interrupted-run recovery
+			// clears the attempt once storage becomes available.
+			coordination.liveAttempts.delete(attemptId);
+			if (activeCtx && rescheduleImmediately) rescheduleAll(sessionGeneration);
 		}
 		return Boolean(task);
 	}

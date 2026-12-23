@@ -904,7 +904,6 @@ test("a busy command lease skips the write and the next refresh retries after re
 		const before = (await shared.read()).revision;
 		await h.refresh();
 		await sleep(80);
-		await h.settle();
 		assert.equal(runs, 0);
 		assert.equal((await shared.read()).revision, before);
 	} finally {
@@ -915,4 +914,224 @@ test("a busy command lease skips the write and the next refresh retries after re
 	await h.settle();
 	await h.refresh();
 	assert.equal((await shared.read()).tasks[0].runCount, 1);
+});
+
+const lockPath = async (shared, id) => {
+	const release = await shared.store.tryLockCommand(id);
+	const dir = path.dirname(shared.file);
+	const name = (await fs.readdir(dir)).find((entry) => entry.includes(".run-"));
+	await release();
+	return path.join(dir, name);
+};
+const counted = (runs) => async (_shell, args) => { runs.push(args.at(-1)); return { code: 0, stdout: "", stderr: "" }; };
+
+test("a command lock that cannot be taken is reported, and retried only on a refresh", async (t) => {
+	const task = makeTask(SHELL);
+	const shared = await sharedState(t, { tasks: [task] });
+	const lock = await lockPath(shared, task.id);
+	await fs.mkdir(lock);
+	await fs.writeFile(path.join(lock, "file"), "");
+	await fs.utimes(lock, new Date(0), new Date(0));
+	const now = performance.now.bind(performance);
+	let ahead = 0;
+	t.mock.method(performance, "now", () => now() + ahead);
+	const runs = [];
+	const h = await shared.open({ exec: counted(runs) });
+	const notices = notified(h);
+	h.context.hasUI = true;
+	await h.start();
+	await sleep(100);
+	ahead = 5000;
+	await h.refresh();
+	await until(() => notices.some((notice) => /ENOTEMPTY/.test(notice)), "the error was shown");
+	const { revision } = await shared.read();
+	await sleep(200);
+	assert.equal((await shared.read()).revision, revision);
+	await fs.rm(path.join(lock, "file"));
+	await fs.utimes(lock, new Date(0), new Date(0));
+	await h.refresh();
+	await sleep(50);
+	ahead = 10_000;
+	await h.refresh();
+	await until(() => runs.length === 1, "it ran once the lock could be taken");
+	await h.settle();
+});
+
+test("a cron occurrence that meets a lock runs once the lock is free, also without catch-up", async (t) => {
+	const at = new Date(Date.now() + 2000);
+	const task = makeTask({ ...SHELL, type: "cron", schedule: `${at.getSeconds()} ${at.getMinutes()} ${at.getHours()} * * *`, due: undefined });
+	const shared = await sharedState(t, { tasks: [task] });
+	const release = await shared.store.tryLockCommand(task.id);
+	const runs = [];
+	const h = await shared.open({ env: { PI_SCHEDULER_CATCHUP_MAX: "0" }, exec: counted(runs) });
+	await h.start();
+	await sleep(at.getTime() - Date.now() + 200);
+	await h.refresh();
+	await sleep(50);
+	assert.deepEqual(runs, []);
+	await release();
+	await h.refresh();
+	await until(() => runs.length === 1, "the occurrence ran");
+	await h.settle();
+	assert.equal((await shared.read()).tasks[0].runCount, 1);
+});
+
+test("a missed cron command that stays busy is announced once", async (t) => {
+	const at = new Date(Date.now() - 60_000);
+	const task = makeTask({ ...SHELL, type: "cron", schedule: `${at.getMinutes()} ${at.getHours()} * * *`, due: undefined });
+	task.nextRun = task.dueAt = new Date(new Date(at).setSeconds(0, 0)).toISOString();
+	const shared = await sharedState(t, { tasks: [task] });
+	const release = await shared.store.tryLockCommand(task.id);
+	const runs = [];
+	const h = await shared.open({ exec: counted(runs) });
+	const notices = notified(h);
+	h.context.hasUI = true;
+	await h.start();
+	for (let i = 0; i < 3; i++) {
+		await h.refresh();
+		await sleep(50);
+	}
+	assert.equal(notices.filter((notice) => /Catching up/.test(notice)).length, 1);
+	await release();
+	await h.refresh();
+	await until(() => runs.length === 1, "ran after release");
+	await h.settle();
+});
+
+test("a task that expires while it is claimed does not keep its lock", async (t) => {
+	const task = makeTask({ ...SHELL, due: 300 });
+	const shared = await sharedState(t, { revision: 50, tasks: [{ ...task, expiresAt: new Date(Date.now() + 500).toISOString() }] });
+	const now = performance.now.bind(performance);
+	let ahead = 0;
+	t.mock.method(performance, "now", () => now() + ahead);
+	const runs = [];
+	const hooks = {};
+	const h = await shared.open({ hooks, exec: counted(runs) });
+	await h.start();
+	hooks.beforeTransact = () => sleep(400);
+	let restored = false;
+	hooks.afterTransact = async () => {
+		if (restored) return;
+		restored = true;
+		hooks.beforeTransact = undefined;
+		assert.equal((await shared.read()).tasks[0].status, "expired");
+		await shared.write({ revision: 20, updatedAt: new Date(Date.now() - 60_000).toISOString(), tasks: [task] });
+		await h.refresh();
+	};
+	await until(() => restored, "the backup was restored");
+	for (let i = 0; i < 4 && runs.length === 0; i++) {
+		await sleep(100);
+		ahead += 5000;
+		await h.refresh();
+	}
+	await until(() => runs.length === 1, "the restored task ran");
+	await h.settle();
+});
+
+test("a missed cron command that is still busy does not hold up the others", async (t) => {
+	const missed = (minutes, command) => {
+		const at = new Date(Math.floor(Date.now() / 60_000 - minutes) * 60_000);
+		const task = makeTask({ ...SHELL, command, type: "cron", schedule: `${at.getMinutes()} ${at.getHours()} * * *`, due: undefined });
+		task.nextRun = task.dueAt = at.toISOString();
+		return task;
+	};
+	const busy = missed(1, "busy");
+	const shared = await sharedState(t, { tasks: [busy, missed(3, "other")] });
+	const release = await shared.store.tryLockCommand(busy.id);
+	const runs = [];
+	const h = await shared.open({ exec: counted(runs) });
+	await h.start();
+	await until(() => runs.length === 1, "the other one ran");
+	assert.deepEqual(runs, ["other"]);
+	await release();
+	await h.settle();
+});
+
+test("a command that waited for a lock still waits after a restore that also removed the lock", async (t) => {
+	const task = makeTask(SHELL);
+	const shared = await sharedState(t, { revision: 50, tasks: [task] });
+	// Only for the scheduler, because the lock itself is still refreshed.
+	let ahead = 0;
+	const clock = { now: () => performance.now() + ahead };
+	const release = await shared.store.tryLockCommand(task.id);
+	const runs = [];
+	const h = await shared.open({ sandbox: { performance: clock }, exec: counted(runs) });
+	await h.start();
+	await sleep(100);
+	ahead += 11_000;
+	await h.refresh();
+	await sleep(100);
+	await release();
+	await shared.write({ revision: 20, updatedAt: new Date(Date.now() - 60_000).toISOString(), tasks: [task] });
+	await h.refresh();
+	await sleep(100);
+	assert.deepEqual(runs, [], "the owner has time to take its lock again");
+	ahead += 11_000;
+	await h.refresh();
+	await until(() => runs.length === 1, "it ran afterwards");
+	await h.settle();
+});
+
+test("an attempt that finds the lock busy after its session ended does not stay behind", async (t) => {
+	const task = makeTask(SHELL);
+	const shared = await sharedState(t, { tasks: [task] });
+	const release = await shared.store.tryLockCommand(task.id);
+	const claiming = deferred();
+	const proceed = deferred();
+	const hooks = {};
+	const h = await shared.open({ hooks });
+	await h.start();
+	hooks.beforeTransact = () => {
+		claiming.resolve();
+		return proceed.promise;
+	};
+	await claiming.promise;
+	await h.stop("new");
+	proceed.resolve();
+	await sleep(100);
+	await release();
+	const attempts = globalThis[Symbol.for("pi-scheduler.liveAttempts")];
+	await until(() => ![...attempts.values()].some(({ taskId }) => taskId === task.id), "the attempt ended");
+});
+
+test("an error right after a command was claimed is shown and saved", async (t) => {
+	const shared = await sharedState(t, { tasks: [makeTask(SHELL)] });
+	const runs = [];
+	let failed = false;
+	const hooks = { afterTransact: async () => {
+		if (failed || (await shared.read()).tasks[0].status !== "running") return;
+		failed = true;
+		throw new Error("disk trouble");
+	} };
+	const h = await shared.open({ hooks, exec: counted(runs) });
+	const notices = notified(h);
+	h.context.hasUI = true;
+	await h.start();
+	await until(() => notices.some((notice) => /disk trouble/.test(notice)), "the error was shown");
+	await h.settle();
+	assert.equal((await shared.read()).tasks[0].lastStatus, "error");
+	assert.deepEqual(runs, []);
+});
+
+test("an error while a cancelled command is saved is not shown as its failure", async (t) => {
+	const shared = await sharedState(t, { tasks: [makeTask(SHELL)] });
+	const gate = deferred();
+	let started = false;
+	const hooks = {};
+	const h = await shared.open({ hooks, exec: () => { started = true; return gate.promise; } });
+	const notices = notified(h);
+	h.context.hasUI = true;
+	await h.start();
+	await until(() => started, "command started");
+	await h.call("cancel_scheduled_task", { id: (await shared.read()).tasks[0].id });
+	let failed = false;
+	hooks.beforeTransact = () => {
+		if (failed) return;
+		failed = true;
+		throw new Error("disk trouble");
+	};
+	gate.resolve({ code: 0, stdout: "", stderr: "" });
+	await until(() => failed, "the store failed");
+	await h.settle();
+	assert.deepEqual(notices.filter((notice) => /disk trouble/.test(notice)), []);
 });

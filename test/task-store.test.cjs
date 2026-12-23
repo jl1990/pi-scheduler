@@ -448,3 +448,25 @@ test("a command that ends while its lock is checked or taken again leaves no loc
 		assert.equal(await locked(), false, operation);
 	}
 });
+
+test("a dead command lock from a clock that was ahead can be reclaimed too", async (t) => {
+	const { store, time, lock } = await commandLock(t);
+	const release = await store.tryLockCommand("id");
+	const path = await lock();
+	await release();
+	await mkdir(path);
+	const later = new Date(Date.now() + 3_600_000);
+	await utimes(path, later, later);
+	assert.equal(await store.tryLockCommand("id"), undefined);
+	time.ahead += 9000;
+	assert.equal(await store.tryLockCommand("id"), undefined);
+	time.ahead += 1100;
+	await (await store.tryLockCommand("id"))();
+});
+
+test("a command lock that cannot be removed does not turn the end of the command into an error", async (t) => {
+	const { store, lock } = await commandLock(t);
+	const release = await store.tryLockCommand("id");
+	await writeFile(join(await lock(), "file"), "");
+	await release();
+});
