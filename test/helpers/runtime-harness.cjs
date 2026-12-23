@@ -65,6 +65,9 @@ async function harness(root, exec, sandboxOverrides = {}) {
         wakes.push({text: message.content, options});
       }
       messages.push({message, options});
+      if (!options?.triggerTurn || !runtime.startsTurns) return;
+      if (runtime.startsTurns === 'synchronously') runtime.startTurn(message);
+      else track(Promise.resolve().then(() => runtime.startTurn(message)));
     },
     exec,
   };
@@ -84,8 +87,13 @@ async function harness(root, exec, sandboxOverrides = {}) {
     ),
   };
   vm.runInNewContext(source + '\nschedulerExtension(pi);', {...sandbox, pi}, {filename: path.join(root, 'extensions/scheduler/index.ts')});
-  return {
+  const runtime = {
     events, tools, commands, messageRenderers, wakes, messages, userMessages, stateFile, context,
+    // Pi confirms a wake only by emitting message_start when its turn starts.
+    // Set to false to reproduce a run Pi rejects: sendMessage still returns
+    // normally and the extension gets no event at all.
+    startsTurns: true,
+    startTurn: message => events.message_start({type: 'message_start', message: {role: 'custom', ...message}}, context),
     start: () => events.session_start({}, context),
     call: (name, args) => tools[name].execute('test', args, undefined, undefined, context),
     tasks: async () => JSON.parse(await fs.readFile(stateFile, 'utf8')).tasks,
@@ -98,6 +106,7 @@ async function harness(root, exec, sandboxOverrides = {}) {
       await fs.rm(stateDir, {recursive: true, force: true});
     },
   };
+  return runtime;
 }
 async function until(predicate, description, timeout = 4000) {
   const deadline = Date.now() + timeout;

@@ -42,7 +42,13 @@ const pi = {
   registerCommand: (name, command) => { commands[name] = command; },
   registerMessageRenderer: () => {},
   sendUserMessage: () => { throw new Error("Scheduler must not send user messages"); },
-  sendMessage: (_, options) => { if (options?.triggerTurn) wakeCount++; }, exec: execShell,
+  sendMessage: (message, options) => {
+    if (!options?.triggerTurn) return;
+    wakeCount++;
+    // As in Pi, only message_start confirms that the wake started a turn.
+    setImmediate(() => events.message_start({ type: "message_start", message: { role: "custom", ...message } }, context));
+  },
+  exec: execShell,
 };
 const sandbox = {
   require: localRequire,

@@ -7,9 +7,10 @@ const { until } = require("./helpers/runtime-harness.cjs");
 const { startLivePi } = require("./helpers/live-pi-session.cjs");
 
 // These tests drive a real Pi session through real busy turns, aborts and
-// Alt+Up. Only the model call is replaced: agent.prompt records the messages
-// it would send and, for the first turn, blocks until the test releases it.
-// No provider is contacted.
+// Alt+Up. agent.prompt records the messages and, for the first turn, blocks
+// until the test releases it; then Pi's own agent loop runs, because the
+// scheduler relies on its events. startLivePi blocks the model request, so no
+// provider is contacted.
 const live = process.env.PI_SCHEDULER_LIVE_TESTS === "1";
 const opts = live ? {} : { skip: "set PI_SCHEDULER_LIVE_TESTS=1 to run installed-Pi wake invariant tests" };
 
@@ -48,14 +49,16 @@ async function interactiveUi(pi) {
 	return ui;
 }
 
-// Real busy turn: the first model call blocks until release().
+// Real busy turn: the first run blocks until release().
 function holdFirstTurn(t, session) {
 	const runs = [];
 	let release = () => {};
 	const blocked = new Promise((resolve) => { release = resolve; });
+	const prompt = session.agent.prompt.bind(session.agent);
 	t.mock.method(session.agent, "prompt", async (messages) => {
 		runs.push(messages.map(textOf));
 		if (runs.length === 1) await blocked;
+		return prompt(messages);
 	});
 	const userSends = [];
 	t.mock.method(session, "sendUserMessage", async (...args) => { userSends.push(args); });
