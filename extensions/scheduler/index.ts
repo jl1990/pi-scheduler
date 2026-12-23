@@ -33,6 +33,8 @@ const PROMPT_HOLD_MS = 30_000;
 const STARTUP_PROMPT_HOLD_MS = 3_000;
 // Longest time that a launch goes on after /reload, in case Pi never ends it.
 const RELOADED_LAUNCH_MS = 5 * 60_000;
+// More than the time between two refreshes, which check the waiting tasks.
+const CLAIM_BEFORE_DEADLINE_MS = 3 * STATE_REFRESH_INTERVAL_MS;
 const DEFAULT_SHELL_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_STORED_OUTPUT_CHARS = 12_000;
 const MAX_PROMPT_OUTPUT_CHARS = 18_000;
@@ -451,11 +453,17 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	}
 
 	// A task that only starts a turn is not claimed until the turn can start. If
-	// the session ends first, the task is still pending for the next one.
+	// the session ends first, the task is still pending for the next one. Without
+	// a later chance to run, it is claimed when due and its wake waits instead.
+	function mustWaitForTurn(task: ScheduledTask | undefined, ctx: ExtensionContext): boolean {
+		if (!task || !isTurnBlocked(ctx)) return false;
+		if (task.action !== "prompt" && !(task.action === "message" && task.triggerTurn !== false)) return false;
+		if (task.expiresAt && Date.parse(task.expiresAt) - Date.now() < CLAIM_BEFORE_DEADLINE_MS) return false;
+		return task.type !== "cron" || (catchUp.windowHours > 0 && catchUp.maxFire > 0);
+	}
+
 	async function waitToStartTurn(taskId: string, ctx: ExtensionContext, generation: number): Promise<void> {
-		const task = tasks.find((candidate) => candidate.id === taskId);
-		if (task?.action !== "prompt" && !(task?.action === "message" && task.triggerTurn !== false)) return;
-		while (isSessionActive(ctx, generation) && isTurnBlocked(ctx)) {
+		while (isSessionActive(ctx, generation) && mustWaitForTurn(tasks.find((task) => task.id === taskId), ctx)) {
 			await new Promise<void>((resolve) => { waitingTasks.push(resolve); });
 		}
 	}
@@ -715,7 +723,10 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			// Cron tasks always have nextRun; dueAt covers state from older releases.
 			/* node:coverage ignore next */
 			&& Date.parse(task.nextRun ?? task.dueAt) <= now.getTime() - minOverdueMs);
-		const overdue = core.selectCatchUpCronTasks(candidates, now, { windowHours: limits.windowHours, maxFire: limits.remaining });
+		// A later refresh catches up the ones that have to wait. They still count
+		// for the limit, so that it keeps the tasks that were missed last.
+		const overdue = core.selectCatchUpCronTasks(candidates, now, { windowHours: limits.windowHours, maxFire: limits.remaining })
+			.filter(({ task }: { task: ScheduledTask }) => !mustWaitForTurn(task, ctx));
 		if (overdue.length === 0 || !isSessionActive(ctx, generation)) return;
 
 		if (ctx.hasUI) {
@@ -729,6 +740,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		try {
 			for (const { task, missedAt } of overdue) {
 				if (!isSessionActive(ctx, generation)) return;
+				if (mustWaitForTurn(task, ctx)) continue;
 				const claimed = await fireTask(task.id, ctx, generation, {
 					// Cron tasks always have nextRun; dueAt covers state from older releases.
 					/* node:coverage ignore next */

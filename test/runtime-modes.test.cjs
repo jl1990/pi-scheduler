@@ -5,6 +5,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const core = require("../extensions/scheduler/scheduler-core.cjs");
 const { until } = require("./helpers/runtime-harness.cjs");
 const { DEAD_PID, SESSION, makeTask, makeRunning, sharedState } = require("./helpers/shared-state.cjs");
 
@@ -505,6 +506,127 @@ test("a task that waits runs when the limit of the launch has passed", async (t)
 	ahead = 6 * 60_000;
 	await next.refresh();
 	await until(() => next.turns().length === 1, "sent after the limit");
+});
+
+const overduePrompt = { action: "prompt", prompt: "overdue", schedule: "* * * * *", due: -61_000 };
+const overdueShell = { action: "shell", command: "check", schedule: "0 0 * * *", due: -25 * 3_600_000 };
+
+test("a missed cron prompt that has to wait does not delay the other missed cron tasks", async (t) => {
+	for (const [max, commands] of [["5", 1], ["1", 0]]) await t.test(`catch up ${max}`, async (t) => {
+		const shared = await sharedState(t, { tasks: [cron(overduePrompt), cron(overdueShell)] });
+		const limit = limitTimer();
+		const ran = [];
+		const notes = [];
+		const h = await shared.open({ sandbox: limit.sandbox, env: { PI_SCHEDULER_CATCHUP_MAX: max }, exec: async (...args) => { ran.push(args); return { code: 0, stdout: "", stderr: "" }; } });
+		h.context.hasUI = true;
+		h.context.ui = { notify: (text) => { if (/Catching up/.test(text)) notes.push(text); }, setWidget() {} };
+		await h.start("startup");
+		await sleep(50);
+		await h.refresh();
+		await sleep(50);
+		assert.equal(ran.length, commands, "the limit still counts the prompt, which was missed last");
+		assertUnclaimed((await shared.read()).tasks[0]);
+		assert.equal(notes.length, commands);
+		await discover(h, "startup");
+		limit.expire();
+		await h.refresh();
+		await until(() => h.turns().length === 1, "caught up after the launch");
+		h.context.isIdle = () => false;
+		await h.refresh();
+		await sleep(50);
+		assert.equal(h.turns().length, 1);
+		assert.equal(ran.length, commands);
+		assert.equal(notes.length, commands + 1, "each task is announced once");
+	});
+});
+
+test("a prompt that the user sends during the catch-up does not delay the commands behind it", async (t) => {
+	const shared = await sharedState(t, { tasks: [
+		cron({ ...overdueShell, command: "first", schedule: "* * * * *" }),
+		cron({ ...overduePrompt, schedule: "0 * * * *", due: -61 * 60_000 }),
+		cron({ ...overdueShell, command: "last" }),
+	] });
+	const ran = [];
+	const h = await shared.open({ sandbox: limitTimer().sandbox, exec: async (_shell, args) => {
+		ran.push(args.at(-1));
+		await h.events.input({ type: "input", text: "question", source: "interactive" }, h.context);
+		return { code: 0, stdout: "", stderr: "" };
+	} });
+	await h.start("resume");
+	await until(() => ran.length === 2, "both commands ran");
+	assert.deepEqual(h.turns(), []);
+	assertUnclaimed((await shared.read()).tasks[1]);
+});
+
+test("a task whose deadline is near runs in time although its turn has to wait", async (t) => {
+	for (const type of ["once", "interval"]) await t.test(type, async (t) => {
+		const task = makeTask({ action: "prompt", prompt: "overdue", type, due: -1000 });
+		task.expiresAt = new Date(Date.now() + 400).toISOString();
+		const shared = await sharedState(t, { tasks: [task] });
+		const h = await shared.open({ sandbox: limitTimer().sandbox });
+		await h.events.input({ type: "input", text: "question", source: "interactive" }, h.context);
+		await h.start("resume");
+		await sleep(600);
+		assert.deepEqual(h.turns(), []);
+		await h.events.agent_start({}, h.context);
+		await h.events.agent_settled({}, h.context);
+		await until(() => h.turns().length === 1, "sent although the deadline has passed");
+	});
+});
+
+test("a task that waits runs once its deadline comes near", async (t) => {
+	let ahead = 0;
+	const task = makeTask({ action: "prompt", prompt: "overdue", due: -1000 });
+	task.expiresAt = new Date(Date.now() + 60_000).toISOString();
+	const shared = await sharedState(t, { tasks: [task] });
+	const h = await shared.open({ sandbox: { Date: class extends Date { constructor(...args) { super(...(args.length ? args : [Date.now() + ahead])); } static now() { return Date.now() + ahead; } } } });
+	await h.start("startup");
+	await sleep(30);
+	await h.refresh();
+	await sleep(30);
+	assertUnclaimed((await shared.read()).tasks[0]);
+	ahead = 50_000;
+	await h.refresh();
+	await until(async () => disposition((await shared.read()).tasks[0]) === "pending", "claimed, and its wake waits");
+	assert.deepEqual(h.turns(), []);
+});
+
+test("a cron prompt that nothing could catch up later does not wait to be claimed", async (t) => {
+	for (const [name, value] of [["PI_SCHEDULER_CATCHUP_MAX", "0"], ["PI_SCHEDULER_CATCHUP_WINDOW_H", "0"]]) await t.test(name, async (t) => {
+		const task = cron({ ...overduePrompt, schedule: "* * * * * *", due: 0, maxRuns: 1 });
+		const shared = await sharedState(t, { tasks: [task] });
+		const { sandbox } = limitTimer();
+		const old = await shared.open({ sandbox, env: { [name]: value } });
+		await old.events.input({ type: "input", text: "question", source: "interactive" }, old.context);
+		await old.start("resume");
+		await until(async () => disposition((await shared.read()).tasks[0]) === "pending", "claimed at its time");
+		await old.stop("reload");
+		const next = await shared.open({ sandbox, env: { [name]: value } });
+		next.context.sessionManager = old.context.sessionManager;
+		await next.start("reload");
+		await next.events.agent_start({}, next.context);
+		await next.events.agent_settled({}, next.context);
+		await until(() => next.turns().length === 1, "sent by the next instance");
+	});
+});
+
+test("a task that another Pi runs in the meantime is not run again after the wait", async (t) => {
+	const shared = await sharedState(t, { tasks: [makeTask({ action: "prompt", prompt: "overdue", scope: "global", due: -1000 })] });
+	const limit = limitTimer();
+	const h = await shared.open({ sandbox: limit.sandbox });
+	await h.start("startup");
+	await sleep(30);
+	await shared.store.transact((tasks) => {
+		core.markScheduledTaskRunning(tasks, tasks[0].id, new Date(), { runOwner: { pid: process.pid, attemptId: "other", sessionFile: "/other.jsonl" } });
+		core.markScheduledTaskCompleted(tasks, tasks[0].id, new Date(), { attemptId: "other", wakeDisposition: "delivered" });
+	});
+	await discover(h, "startup");
+	limit.expire();
+	await sleep(50);
+	await h.refresh();
+	await sleep(50);
+	assert.deepEqual(h.turns(), []);
+	assert.equal((await shared.read()).tasks[0].history.length, 1);
 });
 
 test("other tasks run during the launch", async (t) => {
