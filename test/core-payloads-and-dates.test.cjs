@@ -333,3 +333,49 @@ test("an offset is read wherever Date.parse reads it", () => {
 	for (const text of ["10:00 Dec 2027 -1000", "10:00 2027-12 -1000", "Dec 25 30 2027", "Dec 25 30 2027 10:00 -0500", "2027-10-05 Oct 22:00 -0500", "Dec 2027-12-25 22:00 -05:00", "22:00 2027-10-05 Oct -05:00"]) assert.throws(() => core.parseWhen(text, NOW), /Could not parse/, text);
 	assert.equal(core.splitScheduleCommand("22:00 2027-12-25 +34 600 call", NOW).payload, "+34 600 call");
 });
+
+// Every spelling and position of an offset that Date.parse reads, at hours that
+// move it to the day before, the same day and the day after.
+test("an offset is read in every spelling and position, or the text is refused", () => {
+	const hours = (sign, hour, minutes = 0) => (sign === "-" ? 1 : -1) * (hour * 60 + minutes) * 60_000;
+	const offsets = [];
+	for (const sign of ["+", "-"]) {
+		for (const hour of [0, 3, 5, 9, 10, 12, 14]) {
+			const long = String(hour).padStart(2, "0");
+			for (const text of new Set([String(hour), long, `${hour}00`, `${hour}:00`, `${long}00`, `${long}:00`])) offsets.push([sign + text, hours(sign, hour)]);
+			for (const text of new Set([`${hour}30`, `${hour}:30`, `${long}30`, `${long}:30`])) offsets.push([sign + text, hours(sign, hour, 30)]);
+		}
+	}
+	const dates = ["2027-12-25", "2027/12/25", "12/25/2027", "Dec 25 2027", "December 25, 2027", "25 Dec 2027", "Sat, 25 Dec 2027"];
+	const orders = {
+		"time offset date": (time, offset, date) => `${time} ${offset} ${date}`,
+		"time offset, date": (time, offset, date) => `${time} ${offset}, ${date}`,
+		"time date offset": (time, offset, date) => `${time} ${date} ${offset}`,
+		"date time offset": (time, offset, date) => `${date} ${time} ${offset}`,
+		"date timeoffset": (time, offset, date) => `${date} ${time}${offset}`,
+	};
+	const refused = {};
+	let read = 0;
+	for (const [order, join] of Object.entries(orders)) {
+		for (const date of dates) for (const hour of [0, 5, 10, 22]) for (const [offset, ms] of offsets) {
+			const schedule = join(`${String(hour).padStart(2, "0")}:00`, offset, date);
+			const expected = Date.UTC(2027, 11, 25, hour) + ms;
+			// 0.11.1 and Date.parse agree on what the text means.
+			if (Date.parse(schedule) !== expected) continue;
+			for (const text of [`${schedule} call mom`, `${schedule} :: call mom`]) {
+				let split;
+				try {
+					split = core.splitScheduleCommand(text, NOW);
+				} catch {
+					refused[order] = [...(refused[order] ?? []), text];
+					continue;
+				}
+				assert.equal(new Date(core.parseWhen(split.schedule, NOW).dueAtMs).toISOString(), new Date(expected).toISOString(), text);
+				assert.equal(split.payload, "call mom", text);
+				read++;
+			}
+		}
+	}
+	assert.deepEqual(refused, {});
+	assert.ok(read > 10_000, String(read));
+});

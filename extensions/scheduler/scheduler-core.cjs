@@ -225,7 +225,7 @@ const LEADING_AM_PM = /^([ap])(?:m|\. ?m)\b/i;
 const LEADING_ZONE = /^(?:[Uu][Tt][Cc]|[Gg][Mm][Tt]|[ECMP][SD]T|(?:CE|EE|WE)S?T|BST|IST|JST|KST|MSK|AK[SD]T|HST|AE[SD]T|AC[SD]T|AWST|NZ[SD]T)(?:[+-]\d{1,2}(?::?\d{2})?)?(?=\s|$)|^[+-]\d{2}:?\d{2}(?=\s|$)/;
 
 // "22:00 2027-12-25 -05". No zone is 15 hours or more from UTC.
-const TRAILING_OFFSET = /(:\d.*\s)[+-](?:0?\d|1[0-4]|\d{2}:?\d{2})$/;
+const TRAILING_OFFSET = /(:\d.*\s)[+-](?:0?\d|1[0-4]|\d{1,2}:?\d{2})$/;
 
 // Year, month and day as written in a date that Date.parse accepts, or
 // undefined when the text is not only a date.
