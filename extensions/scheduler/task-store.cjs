@@ -200,11 +200,12 @@ function createTaskStore(options) {
 		const folder = dirname(path);
 		const key = identityOf(JSON.stringify([basename(folder), basename(path), id]));
 		const fallback = ".pi-scheduler-run-" + identityOf(JSON.stringify([path, id]));
-		const guards = new Set([
+		// A fallback in the folder itself would be restored with it.
+		const guards = [...new Set([
 			join(dirname(folder), ".pi-scheduler-run-" + key),
 			resolve(tmpdir(), fallback),
 			resolve(homedir(), fallback),
-		]);
+		])].filter((file) => !file.startsWith(join(folder, sep)));
 		const inner = stateFile + ".run-" + identityOf(id);
 		const releases = [];
 		const unlock = async () => {
@@ -216,19 +217,27 @@ function createTaskStore(options) {
 			for (const file of guards) {
 				// Permissions can change during a restore. Even after obtaining
 				// the preferred guard, respect any lease at an earlier fallback.
-				if (file.startsWith(join(folder, sep))) continue;
-				if ((busy || releases.length) && !await guardExists(file)) continue;
 				try {
+					if ((busy || releases.length) && !await guardExists(file)) continue;
 					const release = await tryLock(id, file);
 					if (release) releases.push(release);
 					else busy = true;
 				} catch (error) {
-					if (!NOT_WRITABLE.includes(error.code) && !NOT_THERE.includes(error.code)) throw error;
 					// A lock that cannot be removed is one that a crash left behind.
-					if (error.syscall !== "rmdir" && await guardExists(file)) throw error;
+					const unusable = NOT_WRITABLE.includes(error.code) || NOT_THERE.includes(error.code);
+					if (unusable && (error.syscall === "rmdir" || !await guardExists(file).catch(() => true))) continue;
+					if (error.syscall === "rmdir") {
+						throw commandLockError(`Pi cannot delete the old lock ${file}.lock (${error.code}). Delete it yourself if no Pi is running this command.`, error);
+					}
+					const place = dirname(file);
+					throw commandLockError(`Pi cannot check ${place} for a copy that is still running (${error.code}). Restore access to it`
+						+ (place === resolve(tmpdir()) ? ", or start every Pi with TMPDIR set to a folder it can open." : "."), error);
 				}
 			}
-			if (!busy && !releases.length) throw new Error("Cannot acquire an external command lock for " + stateFile);
+			if (!guards.length) throw commandLockError(`Pi cannot protect commands while ${path} is not in a folder of its own. Move it to one.`);
+			if (!busy && !releases.length) {
+				throw commandLockError("Pi must be able to create a folder in one of these: " + guards.map((file) => dirname(file)).join(", ") + ".");
+			}
 			// Observe both heartbeats together after a crash.
 			const release = await tryLock(id, inner);
 			if (!release) return undefined;
@@ -240,6 +249,11 @@ function createTaskStore(options) {
 		} finally {
 			if (!claimed) await unlock();
 		}
+	}
+
+	// The scheduler shows this message to the user.
+	function commandLockError(message, cause) {
+		return Object.assign(new Error(message, { cause }), { code: cause?.code, commandLock: true });
 	}
 
 	async function guardExists(file) {

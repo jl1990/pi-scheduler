@@ -3,7 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { mkdtemp, mkdir, readFile, readdir, rm, rmdir, stat, symlink, utimes, writeFile } = require("node:fs/promises");
-const { tmpdir } = require("node:os");
+const { homedir, tmpdir } = require("node:os");
 const { dirname, join, resolve } = require("node:path");
 const { spawn } = require("node:child_process");
 const { createRequire } = require("node:module");
@@ -531,7 +531,12 @@ test("a command cannot start unprotected when every external lock location fails
 	await assert.rejects(store.tryLockCommand("id"), { code: "EIO" }, "another error can hide a lock that is held");
 	assert.equal(await locked(), false);
 	temporary = "ENOENT";
-	await assert.rejects(store.tryLockCommand("id"), /external command lock/);
+	await assert.rejects(store.tryLockCommand("id"), (error) => {
+		assert.equal(error.commandLock, true);
+		assert.match(error.message, /must be able to create a folder in one of these/);
+		for (const place of [dirname(dir), resolve(tmpdir()), resolve(homedir())]) assert.ok(error.message.includes(place), place);
+		return true;
+	});
 	assert.equal(await locked(), false);
 });
 
@@ -631,8 +636,19 @@ test("a temporary directory that cannot hold a lock does not stop commands", asy
 
 	// Any other error can hide a lock that is held.
 	await symlink("unusable", process.env.TMPDIR);
-	await assert.rejects(store.tryLockCommand("id"), { code: "ELOOP" });
+	await assert.rejects(store.tryLockCommand("id"), {
+		code: "ELOOP",
+		commandLock: true,
+		message: `Pi cannot check ${process.env.TMPDIR} for a copy that is still running (ELOOP). Restore access to it, or start every Pi with TMPDIR set to a folder it can open.`,
+	});
 	await rm(process.env.TMPDIR);
+	const usable = process.env.HOME = join(parent, "loop");
+	await symlink("loop", usable);
+	await assert.rejects(store.tryLockCommand("id"), {
+		code: "ELOOP",
+		message: `Pi cannot check ${usable} for a copy that is still running (ELOOP). Restore access to it.`,
+	});
+	await rm(usable);
 
 	await writeFile(join(dir, "nested"), "");
 	for (const tmp of [dir, join(dir, "nested")]) {
@@ -661,4 +677,26 @@ test("a lock left by a crash in a parent that became read-only does not stop the
 	assert.equal(await createTaskStore({ stateFile: join(dir, "tasks.json") }).tryLockCommand("id"), undefined);
 	await taken();
 	assert.deepEqual(await readdir(dir), []);
+});
+
+test("a command lock error names an old lock that cannot be deleted, and a state file without a folder", async (t) => {
+	const { dir, store, time } = await commandLock(t);
+	const parent = dirname(dir);
+	const release = await store.tryLockCommand("id");
+	const guard = join(parent, (await readdir(parent)).find((name) => name.endsWith(".lock")));
+	await release();
+	await mkdir(guard);
+	await writeFile(join(guard, "file"), "");
+	assert.equal(await store.tryLockCommand("id"), undefined);
+	time.ahead += 10_100;
+	await assert.rejects(store.tryLockCommand("id"), {
+		code: "ENOTEMPTY",
+		commandLock: true,
+		message: `Pi cannot delete the old lock ${guard} (ENOTEMPTY). Delete it yourself if no Pi is running this command.`,
+	});
+	const file = resolve("/tasks.json");
+	await assert.rejects(createTaskStore({ stateFile: file }).tryLockCommand("id"), {
+		commandLock: true,
+		message: `Pi cannot protect commands while ${file} is not in a folder of its own. Move it to one.`,
+	});
 });

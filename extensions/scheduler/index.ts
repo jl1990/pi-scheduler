@@ -272,6 +272,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	let renderedWidget: string | undefined;
 	let widgetTick: ReturnType<typeof setInterval> | undefined;
 	let rescheduleAfterRefresh = false;
+	// Tasks whose command lock failed, so that each refresh does not report it again.
+	const lockFailures = new Map<string, string>();
 	let announcedCatchUp = "";
 	const firing = new Set<string>();
 	const heldWakes: PendingWake[] = [];
@@ -1359,6 +1361,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				let claimedAt = new Date();
 				if (candidate.action === "shell" && core.canClaimTask(candidate, claimedAt)) {
 					releaseCommand = await store.tryLockCommand(taskId);
+					lockFailures.delete(taskId);
 					if (!releaseCommand) throw COMMAND_BUSY;
 					claimedAt = new Date();
 				}
@@ -1384,7 +1387,17 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				busy = false;
 				try {
 					task = await claim();
-				} catch (error) {
+				} catch (error: any) {
+					if (error?.commandLock) {
+						// Nothing was claimed. The next refresh tries again.
+						rescheduleImmediately = false;
+						rescheduleAfterRefresh = true;
+						if (lockFailures.get(taskId) !== error.message) {
+							lockFailures.set(taskId, error.message);
+							await runInBackground(() => { throw error; }, ctx, generation, `Scheduled task ${taskId} has not started`);
+						}
+						return false;
+					}
 					if (error !== COMMAND_BUSY) throw error;
 					busy = true;
 					// The next refresh catches up a missed cron run again. Any other

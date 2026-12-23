@@ -1166,3 +1166,55 @@ test("a shell task that expires during lock acquisition never starts and release
 	assert.ok(release);
 	await release();
 });
+
+test("a command that cannot get its lock is reported once, writes nothing, and runs when it can", async (t) => {
+	// A refresh only catches up a cron run that is more than five seconds late.
+	const missed = new Date(Date.now() - 20_000);
+	const schedule = `${missed.getSeconds()} ${missed.getMinutes()} ${missed.getHours()} * * *`;
+	const shared = await sharedState(t, { tasks: [
+		makeTask(SHELL), makeTask({ ...SHELL, type: "cron", schedule, due: missed.setMilliseconds(0) - Date.now() }),
+	] });
+	const runs = [];
+	let blocked = true;
+	let attempts = 0;
+	const h = await shared.open({
+		exec: counted(runs),
+		modules: {
+			"./task-store.cjs": (mod) => ({
+				createTaskStore(options) {
+					const store = mod.createTaskStore(options);
+					return { ...store, async tryLockCommand(id) {
+						attempts++;
+						if (blocked) throw Object.assign(new Error("Pi cannot check /x."), { commandLock: true });
+						return store.tryLockCommand(id);
+					} };
+				},
+			}),
+		},
+	});
+	const notices = notified(h);
+	const reports = () => notices.filter((notice) => /cannot check/.test(notice));
+	h.context.hasUI = true;
+	await h.start();
+	await until(() => reports().length === 2, "both tasks were reported");
+	const { revision, tasks } = await shared.read();
+	for (let i = 0; i < 3; i++) {
+		const before = attempts;
+		await h.refresh();
+		await until(() => attempts >= before + 2, "Pi keeps trying");
+		await h.settle();
+	}
+	assert.deepEqual(reports().sort(), tasks.map(({ id }) => `Scheduled task ${id} has not started: Pi cannot check /x.`).sort());
+	assert.equal((await shared.read()).revision, revision);
+	assert.deepEqual(runs, []);
+
+	blocked = false;
+	await h.refresh();
+	await until(async () => (await shared.read()).tasks.every((task) => task.runCount === 1), "both commands ran");
+	blocked = true;
+	await shared.store.transact((current) => {
+		Object.assign(current[0], { status: "pending", enabled: true, nextRun: tasks[0].nextRun });
+	});
+	await h.refresh();
+	await until(() => reports().length > 2, "a new problem is reported again");
+});
