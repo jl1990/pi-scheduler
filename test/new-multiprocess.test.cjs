@@ -170,10 +170,15 @@ test("replacing tasks.json cannot start a second copy of a live command or block
 	}
 });
 
-for (const fresh of [false, true]) test(`replacing the whole state folder keeps a single command running with a ${fresh ? "fresh" : "running"} peer`, async () => {
-	const h = await createMultiprocessHarness(ROOT);
-	const owner = h.worker("owner");
-	const peer = h.worker("peer");
+for (const { name, fresh, ownerReadOnly, peerReadOnly, missingTmp } of [
+	{ name: "a running peer", fresh: false },
+	{ name: "a fresh peer", fresh: true },
+	{ name: "a fresh peer that can write to the parent when the owner cannot", fresh: true, ownerReadOnly: true },
+	{ name: "a fresh peer with a read-only parent and no temporary directory", fresh: true, ownerReadOnly: true, peerReadOnly: true, missingTmp: true },
+]) test(`replacing the whole state folder keeps a single command running with ${name}`, async () => {
+	const h = await createMultiprocessHarness(ROOT, { missingTmp });
+	const owner = h.worker("owner", { readOnlyParent: ownerReadOnly });
+	const peer = h.worker("peer", { readOnlyParent: peerReadOnly });
 	const finish = path.join(h.dir, "finish");
 	try {
 		await owner.call("start");

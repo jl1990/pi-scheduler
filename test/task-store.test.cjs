@@ -518,8 +518,8 @@ test("both locks that a crash left behind are watched at the same time", async (
 	assert.deepEqual(await readdir(dir), []);
 });
 
-test("a command still runs with the lock in its folder if no place outside can be written", async (t) => {
-	const { dir, stateFile, store, locked } = await commandLock(t);
+test("a command cannot start unprotected when every external lock location fails", async (t) => {
+	const { dir, store, locked } = await commandLock(t);
 	const fs = createRequire(require.resolve("proper-lockfile"))("graceful-fs");
 	const mkdir = fs.mkdir;
 	let temporary = "EIO";
@@ -531,8 +531,71 @@ test("a command still runs with the lock in its folder if no place outside can b
 	await assert.rejects(store.tryLockCommand("id"), { code: "EIO" }, "another error can hide a lock that is held");
 	assert.equal(await locked(), false);
 	temporary = "ENOENT";
-	const release = await store.tryLockCommand("id");
-	assert.equal(await createTaskStore({ stateFile }).tryLockCommand("id"), undefined);
-	await release();
+	await assert.rejects(store.tryLockCommand("id"), /external command lock/);
 	assert.equal(await locked(), false);
+});
+
+test("a peer checks a temporary guard after the parent becomes writable and reclaims it after a crash", async (t) => {
+	const { dir, stateFile, store, lock, time } = await commandLock(t);
+	const fs = createRequire(require.resolve("proper-lockfile"))("graceful-fs");
+	const original = fs.mkdir;
+	let temporary;
+	const mock = t.mock.method(fs, "mkdir", (file, callback) => {
+		if (dirname(file) === dirname(dir)) return callback(Object.assign(new Error("read-only"), { code: "EROFS" }));
+		if (dirname(file) !== dir) temporary = file;
+		return original(file, callback);
+	});
+	const release = await store.tryLockCommand("id");
+	mock.mock.restore();
+	await rmdir(await lock());
+	const peer = createTaskStore({ stateFile });
+	try {
+		assert.equal(await peer.tryLockCommand("id"), undefined);
+	} finally {
+		await release();
+	}
+	await mkdir(temporary);
+	t.after(() => rm(temporary, { recursive: true, force: true }));
+	await utimes(temporary, new Date(0), new Date(0));
+	assert.equal(await peer.tryLockCommand("id"), undefined);
+	time.ahead += 4100;
+	await (await peer.tryLockCommand("id"))();
+	await assert.rejects(stat(temporary), { code: "ENOENT" });
+});
+
+test("a guard in a newly read-only parent cannot be bypassed", async (t) => {
+	const { dir, stateFile, store, lock } = await commandLock(t);
+	const release = await store.tryLockCommand("id");
+	try {
+		await rmdir(await lock());
+		const fs = createRequire(require.resolve("proper-lockfile"))("graceful-fs");
+		const original = fs.mkdir;
+		t.mock.method(fs, "mkdir", (file, callback) => {
+			if (dirname(file) === dirname(dir)) return callback(Object.assign(new Error("read-only"), { code: "EROFS" }));
+			return original(file, callback);
+		});
+		await assert.rejects(createTaskStore({ stateFile }).tryLockCommand("id"), { code: "EROFS" });
+	} finally {
+		await release();
+	}
+});
+
+test("a fallback inside the state folder is skipped and a failed check releases the guard", async (t) => {
+	const { dir, store } = await commandLock(t);
+	const previous = process.env.TMPDIR;
+	t.after(() => {
+		if (previous === undefined) delete process.env.TMPDIR;
+		else process.env.TMPDIR = previous;
+	});
+	process.env.TMPDIR = join(dirname(dir), "broken");
+	await writeFile(process.env.TMPDIR, "");
+	await assert.rejects(store.tryLockCommand("id"), { code: "ENOTDIR" });
+	await rm(process.env.TMPDIR);
+	await writeFile(join(dir, "nested"), "");
+	for (const tmp of [dir, join(dir, "nested")]) {
+		// Even a broken temporary path in the subtree being restored must be ignored.
+		process.env.TMPDIR = tmp;
+		await (await store.tryLockCommand("id"))();
+	}
+	assert.deepEqual(await readdir(dirname(dir)), ["state"]);
 });

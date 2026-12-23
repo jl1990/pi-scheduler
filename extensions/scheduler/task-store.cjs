@@ -1,8 +1,8 @@
 "use strict";
 
 const { mkdir, readFile, rename, rm, stat, writeFile } = require("node:fs/promises");
-const { tmpdir } = require("node:os");
-const { basename, dirname, join, resolve } = require("node:path");
+const { homedir, tmpdir } = require("node:os");
+const { basename, dirname, join, resolve, sep } = require("node:path");
 const { createHash, randomUUID } = require("node:crypto");
 const { createRequire } = require("node:module");
 const lockfile = require("proper-lockfile");
@@ -198,35 +198,56 @@ function createTaskStore(options) {
 		const path = resolve(stateFile);
 		const folder = dirname(path);
 		const key = identityOf(JSON.stringify([basename(folder), basename(path), id]));
-		let guard;
-		try {
-			guard = await tryLock(id, join(dirname(folder), ".pi-scheduler-run-" + key));
-		} catch (error) {
-			if (!NOT_WRITABLE.includes(error.code)) throw error;
-			guard = await tryLock(id, join(tmpdir(), ".pi-scheduler-run-" + identityOf(JSON.stringify([path, id])))).catch((reason) => {
-				// Without any place outside the folder, the lock inside it has to do.
-				if (NOT_WRITABLE.includes(reason.code) || reason.code === "ENOENT") return async () => {};
-				throw reason;
-			});
-		}
+		const fallback = ".pi-scheduler-run-" + identityOf(JSON.stringify([path, id]));
+		const guards = new Set([
+			join(dirname(folder), ".pi-scheduler-run-" + key),
+			resolve(tmpdir(), fallback),
+			resolve(homedir(), fallback),
+		]);
 		const inner = stateFile + ".run-" + identityOf(id);
-		if (!guard) {
-			// A crash leaves both locks. Watch them together, not one after the other.
-			await (await tryLock(id, inner))?.();
-			return undefined;
-		}
-		let release;
-		try {
-			release = await tryLock(id, inner);
-		} finally {
-			if (!release) await guard();
-		}
-		if (!release) return undefined;
-		contenders.delete(id);
-		return async () => {
-			await release();
-			await guard();
+		const releases = [];
+		const unlock = async () => {
+			for (const release of releases.reverse()) await release();
 		};
+		let claimed = false;
+		try {
+			let busy = false;
+			for (const file of guards) {
+				// Permissions can change during a restore. Even after obtaining
+				// the preferred guard, respect any lease at an earlier fallback.
+				if (file.startsWith(join(folder, sep))) continue;
+				if ((busy || releases.length) && !await guardExists(file)) continue;
+				try {
+					const release = await tryLock(id, file);
+					if (release) releases.push(release);
+					else busy = true;
+				} catch (error) {
+					if (!NOT_WRITABLE.includes(error.code) && error.code !== "ENOENT") throw error;
+					if (await guardExists(file)) throw error;
+				}
+			}
+			if (!busy && !releases.length) throw new Error("Cannot acquire an external command lock for " + stateFile);
+			// Observe both heartbeats together after a crash.
+			const release = await tryLock(id, inner);
+			if (!release) return undefined;
+			releases.push(release);
+			if (busy) return undefined;
+			contenders.delete(id);
+			claimed = true;
+			return unlock;
+		} finally {
+			if (!claimed) await unlock();
+		}
+	}
+
+	async function guardExists(file) {
+		try {
+			await stat(file + ".lock");
+			return true;
+		} catch (error) {
+			if (error.code === "ENOENT") return false;
+			throw error;
+		}
 	}
 
 	async function tryLock(id, file) {

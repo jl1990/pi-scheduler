@@ -6,15 +6,22 @@ const path = require("node:path");
 const { fork } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 
-async function createMultiprocessHarness(root) {
+async function createMultiprocessHarness(root, { missingTmp = false } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-scheduler-multiprocess-"));
   const stateFile = path.join(dir, "state", "tasks.json");
   await fs.mkdir(path.dirname(stateFile));
+  const home = path.join(dir, "home");
+  const tmp = path.join(dir, "tmp");
+  await fs.mkdir(home);
+  if (!missingTmp) await fs.mkdir(tmp);
+  const env = { ...process.env, HOME: home, USERPROFILE: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp };
   const sessionFile = path.join(dir, "session.jsonl");
   const workerFile = path.join(root, "test/helpers/multiprocess-worker.cjs");
   const children = [];
-  function worker(name) {
-    const child = fork(workerFile, [root, stateFile, sessionFile], { detached: true, stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  function worker(name, { readOnlyParent = false } = {}) {
+    const args = [root, stateFile, sessionFile];
+    if (readOnlyParent) args.push("--read-only-parent");
+    const child = fork(workerFile, args, { env, detached: true, stdio: ["ignore", "ignore", "inherit", "ipc"] });
     const pending = new Map();
     let exited = false;
     const exitPromise = new Promise((resolve) => {

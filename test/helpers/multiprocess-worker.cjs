@@ -12,6 +12,17 @@ const source = stripTypeScriptTypes(readFileSync(path.join(root, "extensions/sch
   .replace(/^import .*;$/gm, (line) => ' '.repeat(line.length))
   .replace("export default function schedulerExtension", "function schedulerExtension");
 const localRequire = createRequire(path.join(root, "extensions/scheduler/index.ts"));
+// Only this worker sees the parent as read-only, even when tests run as root.
+// The scheduler folder itself, the temporary directory and home use real I/O.
+if (process.argv.includes("--read-only-parent")) {
+  const lockFs = createRequire(localRequire.resolve("proper-lockfile"))("graceful-fs");
+  const mkdir = lockFs.mkdir;
+  const parent = path.dirname(path.dirname(stateFile));
+  lockFs.mkdir = (file, ...args) => {
+    if (path.dirname(file) === parent) return args.at(-1)(Object.assign(new Error("Read-only parent"), { code: "EROFS" }));
+    return mkdir(file, ...args);
+  };
+}
 const events = {}, tools = {}, commands = {};
 const context = { cwd: root, hasUI: false, isIdle: () => true, sessionManager: { getSessionFile: () => sessionFile } };
 

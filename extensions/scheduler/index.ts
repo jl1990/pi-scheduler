@@ -809,6 +809,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		// A prompt that already waits keeps its slot when a busy command is free again.
 		eligible.sort((a: any, b: any) => Number(limits.waiting.has(b.task.id)) - Number(limits.waiting.has(a.task.id)));
 		const selected = eligible.slice(0, limits.remaining);
+		// Reservations decide which tasks fit. Run those tasks newest first.
+		selected.sort((a: any, b: any) => b.missedAt.getTime() - a.missedAt.getTime());
 		let next = selected.length;
 		const waiting = [];
 		const overdue = [];

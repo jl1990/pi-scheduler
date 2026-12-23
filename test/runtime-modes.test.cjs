@@ -605,6 +605,34 @@ for (const slots of [1, 2]) test(`a cron command that is no longer busy does not
 	assert.deepEqual(ran, others);
 });
 
+test("cron catch-up still runs newest first when a waiting prompt and a busy command both fit", async (t) => {
+	const busy = missed(30, overdueShell);
+	const shared = await sharedState(t, { tasks: [busy, missed(60, overduePrompt)] });
+	const claims = [];
+	const h = await shared.open({
+		env: { PI_SCHEDULER_CATCHUP_MAX: "2" },
+		hooks: {
+			afterTransact({ tasks }) {
+				const running = tasks.find((task) => task.status === "running");
+				if (running) claims.push(running.action);
+			},
+		},
+	});
+	const release = await shared.store.tryLockCommand(busy.id);
+	try {
+		await h.start("startup");
+		await h.settle();
+		assert.deepEqual(claims, []);
+	} finally {
+		await release();
+	}
+	await discover(h, "startup");
+	await h.events.agent_start({}, h.context);
+	await h.refresh();
+	await h.settle();
+	assert.deepEqual(claims, ["shell", "prompt"]);
+});
+
 test("a slow cron command does not cost a waiting prompt its catch-up window", async (t) => {
 	let ahead = 0;
 	const shared = await sharedState(t, { tasks: [
