@@ -317,3 +317,19 @@ test("a.m. and p.m. are read like AM and PM", () => {
 		assert.equal(core.parseWhen(split.schedule, NOW).dueAtMs, due, text);
 	}
 });
+
+test("an offset is read wherever Date.parse reads it", () => {
+	const wrongDay = [["22:00 -0500, Dec 25 2027", "2027-12-26T03:00:00.000Z"], ["10:00 +0200, 2027-12-25", "2027-12-25T08:00:00.000Z"], ["22:00 -05:00; Dec 25 2027", "2027-12-26T03:00:00.000Z"],
+		["22:00 2027-12-25 -05:00", "2027-12-26T03:00:00.000Z"], ["22:00 12/25/2027 -0500", "2027-12-26T03:00:00.000Z"], ["01:00 25 Dec 2027 +09:00", "2027-12-24T16:00:00.000Z"],
+		["Sat Dec 25 22:00:00 2027 -0500", "2027-12-26T03:00:00.000Z"], ["22:00 Dec 25 2027 -0500", "2027-12-26T03:00:00.000Z"],
+		["22:00 2027-12-25 -05", "2027-12-26T03:00:00.000Z"], ["22:00 Dec 25 2027 -5", "2027-12-26T03:00:00.000Z"], ["22:00 25 Dec 2027 -10", "2027-12-26T08:00:00.000Z"], ["05:00 2027-12-25 +13", "2027-12-24T16:00:00.000Z"]];
+	for (const [schedule, expected] of wrongDay) {
+		for (const text of [`${schedule} call mom`, `${schedule} :: call mom`]) {
+			const split = core.splitScheduleCommand(text, NOW);
+			assert.equal(split.payload, "call mom", text);
+			assert.equal(new Date(core.parseWhen(split.schedule, NOW).dueAtMs).toISOString(), expected, text);
+		}
+	}
+	for (const text of ["10:00 Dec 2027 -1000", "10:00 2027-12 -1000", "Dec 25 30 2027", "Dec 25 30 2027 10:00 -0500", "2027-10-05 Oct 22:00 -0500", "Dec 2027-12-25 22:00 -05:00", "22:00 2027-10-05 Oct -05:00"]) assert.throws(() => core.parseWhen(text, NOW), /Could not parse/, text);
+	assert.equal(core.splitScheduleCommand("22:00 2027-12-25 +34 600 call", NOW).payload, "+34 600 call");
+});

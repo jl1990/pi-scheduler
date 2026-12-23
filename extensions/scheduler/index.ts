@@ -290,11 +290,12 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	// Limits for missed cron runs, and how many of them this session may still start.
 	let catchUp = { windowHours: 0, maxFire: 0, remaining: 0, running: false };
 	// Runs from the user's input until its turn starts.
-	let promptHold: ReturnType<typeof setTimeout> | undefined;
-	let promptHoldUntil = 0;
+	let promptHoldTimer: ReturnType<typeof setTimeout> | undefined;
 	let sessionManager: ExtensionContext["sessionManager"] | undefined;
 	// Set when a shutdown leaves unsent wakes for the next instance to recover.
 	let keepUnsentWakes = false;
+	// A /reload ended this instance before Pi started it.
+	let endedUnstarted = false;
 	const store = createTaskStore({ stateFile: STATE_FILE, sanitize: core.sanitizeTasks, observe: followAttempts });
 	const widgetStore = createWidgetStore({ stateFile: STATE_FILE });
 
@@ -395,26 +396,39 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		wakeDrainTimer = undefined;
 	}
 
-	function holdWakesForPrompt(ctx: ExtensionContext, limitMs: number): void {
-		const generation = sessionGeneration;
-		releasePromptHold();
-		promptHoldUntil = Date.now() + limitMs;
-		promptHold = setTimeout(() => {
-			promptHold = undefined;
-			scheduleWakeDrain(ctx, generation);
-		}, limitMs);
-		promptHold?.unref?.();
+	// Pi can call the handlers of an instance that a /reload has replaced, or not
+	// started yet. The context of a replaced one throws, so this keeps the session.
+	function sessionOf(ctx: ExtensionContext): ExtensionContext["sessionManager"] {
+		return sessionManager ??= ctx.sessionManager;
+	}
+
+	function isHeldForPrompt(session: ExtensionContext["sessionManager"]): boolean {
+		return (coordination.promptHolds.get(session) ?? 0) > performance.now();
 	}
 
 	// Pi is starting its extensions, for as long as they take, and may have a
 	// prompt from its command line to send afterwards.
-	function isLaunching(ctx: ExtensionContext): boolean {
-		return (coordination.launches.get(ctx.sessionManager) ?? 0) > Date.now();
+	function isLaunching(session: ExtensionContext["sessionManager"]): boolean {
+		return (coordination.launches.get(session) ?? 0) > performance.now();
 	}
 
-	function releasePromptHold(): void {
-		clearTimeout(promptHold);
-		promptHold = undefined;
+	function holdWakesForPrompt(ctx: ExtensionContext, limitMs: number): void {
+		const session = sessionOf(ctx);
+		const generation = sessionGeneration;
+		coordination.promptHolds.set(session, performance.now() + limitMs);
+		clearTimeout(promptHoldTimer);
+		// Otherwise the instance that starts next sets the timer.
+		if (!activeCtx) return;
+		promptHoldTimer = setTimeout(() => {
+			coordination.promptHolds.delete(session);
+			scheduleWakeDrain(ctx, generation);
+		}, limitMs);
+		promptHoldTimer?.unref?.();
+	}
+
+	function releasePromptHold(ctx: ExtensionContext): void {
+		clearTimeout(promptHoldTimer);
+		coordination.promptHolds.delete(sessionOf(ctx));
 	}
 
 	function clearTimers(): void {
@@ -815,7 +829,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	// Pi looks idle while it prepares the user's prompt, but a turn started then
 	// makes it reject the user's text.
 	function canStartTurn(ctx: ExtensionContext): boolean {
-		return ctx.isIdle() && !isLaunching(ctx) && !promptHold && !isSingleShot(ctx);
+		return ctx.isIdle() && !isLaunching(ctx.sessionManager) && !isHeldForPrompt(ctx.sessionManager) && !isSingleShot(ctx);
 	}
 
 	function canDeliverWakeNow(ctx: ExtensionContext, duringDrain = false): boolean {
@@ -1429,24 +1443,22 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	// Pi emits this after the session_start handlers of all extensions.
 	pi.on("resources_discover", (event, ctx) => {
 		if (event.reason === "reload") return;
-		// During a /reload this can be the old instance, with a context that throws.
-		const session = sessionManager ?? ctx.sessionManager;
-		if (!coordination.launches.delete(session)) return;
-		if (!activeCtx) coordination.promptHolds.set(session, Math.max(coordination.promptHolds.get(session) ?? 0, Date.now() + STARTUP_PROMPT_HOLD_MS));
-		else if (!promptHold) holdWakesForPrompt(ctx, STARTUP_PROMPT_HOLD_MS);
+		const session = sessionOf(ctx);
+		if (isLaunching(session) && !isHeldForPrompt(session)) holdWakesForPrompt(ctx, STARTUP_PROMPT_HOLD_MS);
+		coordination.launches.set(session, 0);
 	});
 
 	pi.on("input", (event, ctx) => {
 		// Input for a running turn is queued into it and starts no turn of its own.
-		if (!ctx.isIdle()) return;
+		if (activeCtx && !ctx.isIdle()) return;
 		// Another extension can send a message before Pi sends its first prompt.
-		if (event.source !== "extension") coordination.launches.delete(ctx.sessionManager);
+		if (event.source !== "extension") coordination.launches.set(sessionOf(ctx), 0);
 		// Another extension can handle the input without a turn, so do not wait forever.
 		holdWakesForPrompt(ctx, PROMPT_HOLD_MS);
 	});
 
-	pi.on("agent_start", () => {
-		releasePromptHold();
+	pi.on("agent_start", (_event, ctx) => {
+		releasePromptHold(ctx);
 		lastHeldWakeDispatchedAt = undefined;
 	});
 
@@ -1464,16 +1476,17 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	}
 
 	pi.on("session_start", async (event, ctx) => {
+		// Pi goes on with its launch, and its context may not throw yet.
+		if (endedUnstarted) return;
 		coordination.liveWakeOwners.add(instanceId);
 		activeCtx = ctx;
+		sessionManager = ctx.sessionManager;
 		const generation = ++sessionGeneration;
 		clearWakeDrainTimer();
-		releasePromptHold();
-		sessionManager = ctx.sessionManager;
-		if (event?.reason === "startup") coordination.launches.set(sessionManager, Infinity);
-		const holdMs = (coordination.promptHolds.get(ctx.sessionManager) ?? 0) - Date.now();
-		coordination.promptHolds.delete(ctx.sessionManager);
-		if (event?.reason === "reload" && holdMs > 0 && ctx.isIdle()) holdWakesForPrompt(ctx, holdMs);
+		if (event?.reason === "startup") coordination.launches.set(ctx.sessionManager, Infinity);
+		const holdMs = (coordination.promptHolds.get(ctx.sessionManager) ?? 0) - performance.now();
+		if (holdMs > 0 && ctx.isIdle()) holdWakesForPrompt(ctx, holdMs);
+		else releasePromptHold(ctx);
 		const droppedHeldWakes = heldWakes.splice(0);
 		drainRequestedWhileDraining = false;
 		deferredInterruptedWake = false;
@@ -1535,6 +1548,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async (event, ctx) => {
+		if (sessionGeneration === 0) endedUnstarted = true;
 		const generation = ++sessionGeneration;
 		// /reload keeps the session, so its next instance delivers what this one
 		// could not. A single-shot session leaves that to the next one to open it.
@@ -1546,9 +1560,10 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		lastHeldWakeDispatchedAt = undefined;
 		clearTimers();
 		clearWakeDrainTimer();
-		if (isLaunching(ctx)) coordination.launches.set(ctx.sessionManager, Date.now() + RELOADED_LAUNCH_MS);
-		if (promptHold) coordination.promptHolds.set(ctx.sessionManager, promptHoldUntil);
-		releasePromptHold();
+		if (event?.reason === "reload") clearTimeout(promptHoldTimer);
+		else releasePromptHold(ctx);
+		const session = sessionOf(ctx);
+		if (isLaunching(session) || (endedUnstarted && !coordination.launches.has(session))) coordination.launches.set(session, performance.now() + RELOADED_LAUNCH_MS);
 		stopWidgetTick();
 		refreshLoop.stop();
 		if (ctx.hasUI) {

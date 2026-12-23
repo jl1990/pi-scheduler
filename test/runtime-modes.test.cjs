@@ -311,9 +311,186 @@ test("the end of a launch can reach the instance of a /reload before it starts",
 	assert.ok(delay > 2000 && delay <= 3000, String(delay));
 });
 
+// Pi makes every property of the context of a replaced instance throw.
+const staleContext = new Proxy({}, { get() { throw new Error("stale"); } });
+
+async function reloading(t, sandbox = {}) {
+	const shared = await sharedState(t, { tasks: [makeTask({ action: "prompt", prompt: "overdue", due: -1000 })] });
+	const limit = limitTimer();
+	const open = async (context) => {
+		const h = await shared.open({ sandbox: { ...limit.sandbox, ...sandbox } });
+		if (context) h.context.sessionManager = context.sessionManager;
+		return h;
+	};
+	const held = async (h) => {
+		await until(async () => (await shared.read()).tasks[0].history?.length === 1, "overdue prompt ran");
+		await h.refresh();
+		await sleep(20);
+		assert.deepEqual(h.turns(), [], "a turn now makes Pi reject the user's text");
+	};
+	return { limit, open, held };
+}
+
+test("a prompt that Pi sends in the middle of a /reload holds the wakes of the next instance", async (t) => {
+	for (const early of [true, false]) await t.test(early ? "through the next instance" : "through the replaced one", async (t) => {
+		const { limit, open, held } = await reloading(t);
+		const old = await open();
+		await old.start("startup");
+		await old.stop("reload");
+		const next = await open(old.context);
+		const [h, context] = early ? [next, next.context] : [old, staleContext];
+		const before = limit.armed.length;
+		await discover(h, "startup", context);
+		await h.events.input({ type: "input", text: "question", source: "interactive" }, context);
+		assert.equal(limit.armed.length, before, "the next instance sets the timer");
+		await next.start("reload");
+		await held(next);
+		assert.ok(limit.armed.at(-1).delay > 20_000);
+		await next.events.agent_start({}, next.context);
+		await next.events.agent_settled({}, next.context);
+		await until(() => next.turns().length === 1, "sent after the user's turn");
+	});
+});
+
+test("a turn that starts in the middle of a /reload ends the hold of its prompt", async (t) => {
+	const { limit, open } = await reloading(t);
+	const old = await open();
+	await old.start("startup");
+	await discover(old, "startup");
+	await old.events.input({ type: "input", text: "question", source: "interactive" }, old.context);
+	await old.stop("reload");
+	await old.events.agent_start({}, staleContext);
+	const next = await open(old.context);
+	const before = limit.armed.length;
+	await next.start("reload");
+	assert.equal(limit.armed.length, before, "nothing left to hold");
+	await until(() => next.turns().length === 1, "wake sent");
+});
+
+test("a /reload before Pi has started the scheduler keeps wakes waiting for the end of the launch", async (t) => {
+	const { limit, open, held } = await reloading(t);
+	const old = await open();
+	await old.stop("reload");
+	const next = await open(old.context);
+	await next.start("reload");
+	await discover(next, "reload");
+	await held(next);
+	// Pi goes on with the launch, first in the replaced instance.
+	await old.events.session_start({ type: "session_start", reason: "startup" }, staleContext);
+	await old.events.input({ type: "input", text: "from an extension", source: "extension" }, staleContext);
+	await old.events.agent_start({}, staleContext);
+	await held(next);
+	await discover(next, "startup");
+	assert.equal(limit.armed.at(-1).delay, 3000);
+	limit.expire();
+	await until(() => next.turns().length === 1, "sent after the launch");
+});
+
+test("a /reload in a session that did not begin with a launch does not hold wakes", async (t) => {
+	for (const reason of ["new", "resume", "fork"]) await t.test(reason, async (t) => {
+		const { limit, open } = await reloading(t);
+		const old = await open();
+		old.context.isIdle = () => false;
+		await old.start(reason);
+		await old.stop("reload");
+		const next = await open(old.context);
+		next.context.isIdle = () => true;
+		await next.start("reload");
+		await until(() => next.turns().length === 1, "wake sent");
+		assert.equal(limit.armed.length, 0);
+	});
+});
+
+test("an instance that a /reload ends before Pi starts it stays ended", async (t) => {
+	const { limit, open, held } = await reloading(t);
+	const old = await open();
+	await old.stop("reload");
+	// Pi goes on with the launch while other extensions still shut down, so the
+	// context of this instance does not throw yet.
+	await old.start("startup");
+	await sleep(50);
+	const next = await open(old.context);
+	await next.start("reload");
+	await held(next);
+	assert.deepEqual(old.turns(), []);
+	await discover(next, "startup");
+	limit.expire();
+	await until(() => next.turns().length === 1, "sent by the instance that is running");
+});
+
+test("a message sent before Pi starts the scheduler holds its wakes", async (t) => {
+	for (const reason of ["startup", "new"]) await t.test(reason, async (t) => {
+		const { limit, open, held } = await reloading(t);
+		const h = await open();
+		await h.events.input({ type: "input", text: "from an extension", source: "extension" }, h.context);
+		await h.start(reason);
+		await discover(h, "startup");
+		await held(h);
+		assert.ok(limit.armed.at(-1).delay > 20_000);
+		await h.events.agent_start({}, h.context);
+		await h.events.agent_settled({}, h.context);
+		await until(() => h.turns().length === 1, "sent after that turn");
+	});
+});
+
+test("a message before the scheduler starts does not hide the launch from a /reload", async (t) => {
+	const { open, held } = await reloading(t);
+	const old = await open();
+	await old.events.input({ type: "input", text: "from an extension", source: "extension" }, old.context);
+	await old.events.agent_start({}, old.context);
+	await old.stop("reload");
+	const next = await open(old.context);
+	await next.start("reload");
+	await held(next);
+});
+
+test("only a /reload passes the hold of a prompt on", async (t) => {
+	const { limit, open } = await reloading(t);
+	const old = await open();
+	await old.start("resume");
+	await old.events.input({ type: "input", text: "question", source: "interactive" }, old.context);
+	await old.stop("fork");
+	const next = await open(old.context);
+	await next.start("fork");
+	await until(() => next.turns().length === 1, "wake sent");
+	assert.equal(limit.armed.length, 0);
+});
+
+test("a change of the clock does not end or extend the hold of a prompt", async (t) => {
+	let ahead = 0;
+	const { limit, open, held } = await reloading(t, { Date: class extends Date { constructor(...args) { super(...(args.length ? args : [Date.now() + ahead])); } static now() { return Date.now() + ahead; } } });
+	const old = await open();
+	await old.start("resume");
+	await old.events.input({ type: "input", text: "question", source: "interactive" }, old.context);
+	ahead = 60_000;
+	await held(old);
+	await old.stop("reload");
+	ahead = -3_600_000;
+	const next = await open(old.context);
+	await next.start("reload");
+	const { delay } = limit.armed.at(-1);
+	assert.ok(delay > 20_000 && delay <= 30_000, String(delay));
+});
+
+test("a second /reload after the launch does not hold wakes again", async (t) => {
+	const { limit, open } = await reloading(t);
+	const first = await open();
+	await first.start("startup");
+	await discover(first, "startup");
+	await first.events.agent_start({}, first.context);
+	await first.stop("reload");
+	const second = await open(first.context);
+	await second.stop("reload");
+	const third = await open(first.context);
+	const before = limit.armed.length;
+	await third.start("reload");
+	assert.equal(limit.armed.length, before);
+	await until(() => third.turns().length === 1, "wake sent");
+});
+
 test("a launch that never ends after a /reload does not hold wakes forever", async (t) => {
 	let ahead = 0;
-	const { h } = await launched(t, { Date: class extends Date { constructor(...args) { super(...(args.length ? args : [Date.now() + ahead])); } static now() { return Date.now() + ahead; } } });
+	const { h } = await launched(t, { performance: { now: () => performance.now() + ahead } });
 	await h.stop("reload");
 	await h.start("reload");
 	await h.refresh();

@@ -53,7 +53,7 @@ const pi = {
 const sandbox = {
   require: localRequire,
   process: { ...process, env: { ...process.env, PI_SCHEDULER_STATE_FILE: stateFile } },
-  console, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
+  console, performance, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
   Cron: localRequire("croner").Cron, randomUUID, homedir: () => path.dirname(stateFile), join: path.join,
   StringEnum: (values) => ({ enum: values }), Text: class {},
   truncateToWidth: (text) => text,

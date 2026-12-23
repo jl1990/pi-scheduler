@@ -224,6 +224,9 @@ const ZONE_OFFSET = /(z|gmt|utc|[ecmp][sd]t|:\d{2}(?:\.\d+)?|[ap]m)\s*[+-]\d{1,2
 const LEADING_AM_PM = /^([ap])(?:m|\. ?m)\b/i;
 const LEADING_ZONE = /^(?:[Uu][Tt][Cc]|[Gg][Mm][Tt]|[ECMP][SD]T|(?:CE|EE|WE)S?T|BST|IST|JST|KST|MSK|AK[SD]T|HST|AE[SD]T|AC[SD]T|AWST|NZ[SD]T)(?:[+-]\d{1,2}(?::?\d{2})?)?(?=\s|$)|^[+-]\d{2}:?\d{2}(?=\s|$)/;
 
+// "22:00 2027-12-25 -05". No zone is 15 hours or more from UTC.
+const TRAILING_OFFSET = /(:\d.*\s)[+-](?:0?\d|1[0-4]|\d{2}:?\d{2})$/;
+
 // Year, month and day as written in a date that Date.parse accepts, or
 // undefined when the text is not only a date.
 function writtenDate(input) {
@@ -241,6 +244,8 @@ function writtenDate(input) {
 	const yearMonth = /(?<!\d)(\d{4})-(\d{1,2})(?![-/.\d])/.exec(date);
 	if (month) {
 		const numbers = date.match(/\d+/g) ?? [];
+		// The zone of git's "Sat Dec 25 22:00:00 2027 -0500".
+		if (numbers.length > 2 && TRAILING_OFFSET.test(text) && /[+-]\d+$/.test(date)) numbers.pop();
 		// Date.parse reads "2027-12-25 May" as May 12, and "Dec 25 2027 March" as March 25.
 		const months = words.filter((word) => MONTHS.includes(word.slice(0, 3)));
 		if (numbers.length > 2 || yearMonth || months.length > 1) return undefined;
@@ -269,7 +274,7 @@ function parseAbsoluteMs(text) {
 	if (!date) return Number.NaN;
 	// It also reads "-5" after a time as a zone, even in "10:00 Sept.-5 2027". So
 	// without the zone, it must find the day that was written.
-	const local = input.replace(ZONE_OFFSET, "$1")
+	const local = input.replace(ZONE_OFFSET, "$1").replace(TRAILING_OFFSET, "$1").replace(/[,;]/g, " ")
 		.replace(/(?<![a-z])(?:z|utc|gmt|[ecmp][sd]t)(?![a-z])/gi, " ").replace(/(?<!\d)24:00/, "00:00").trim()
 		.replace(/^\d{4}-\d{2}(?:-\d{2})?$/, "$& 00:00");
 	if (new Date(Date.parse(local)).setHours(0, 0, 0, 0) !== localDateMs(...date)) return Number.NaN;
