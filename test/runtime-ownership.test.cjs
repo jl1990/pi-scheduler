@@ -872,3 +872,30 @@ test("a command starts although memory still shows the state from before its cla
 	await h.settle();
 	assert.equal((await shared.read()).tasks[0].history[0].outcome.status, "success");
 });
+
+test("a busy command lease skips the write and the next refresh retries after release", async (t) => {
+	const task = makeTask(SHELL);
+	const shared = await sharedState(t, { tasks: [task] });
+	const release = await shared.store.tryLockCommand(task.id, new AbortController());
+	let runs = 0;
+	const h = await shared.open({ exec: async () => {
+		runs++;
+		return { code: 0, stdout: "", stderr: "" };
+	} });
+	try {
+		await h.start();
+		const before = (await shared.read()).revision;
+		await h.refresh();
+		await sleep(80);
+		await h.settle();
+		assert.equal(runs, 0);
+		assert.equal((await shared.read()).revision, before);
+	} finally {
+		await release();
+	}
+	await h.refresh();
+	await until(() => runs === 1, "ran after release");
+	await h.settle();
+	await h.refresh();
+	assert.equal((await shared.read()).tasks[0].runCount, 1);
+});

@@ -405,9 +405,9 @@ for (const saved of [false, true]) test(`a newer backup that replaces an older o
 	await assertRunsAfterwards(x, x.h);
 });
 
-test("successively newer backups below the original revision still give the owner time to reclaim", async (t) => {
+for (const middle of [22, 30]) test(`successively newer backups (20, ${middle}, 40) still give the owner time to reclaim`, async (t) => {
 	const x = await restoredWhileOtherRuns(t);
-	for (const revision of [20, 30]) {
+	for (const revision of [20, middle]) {
 		await x.shared.write({ revision, updatedAt: new Date(Date.now() - (60 - revision) * 3000).toISOString() });
 		await x.h.refresh();
 		x.time.offset += 11_000;
@@ -475,6 +475,35 @@ for (const [when, first] of [["is saved", { revision: 101, ago: 0 }], ["was rest
 		await until(() => runs.length > 0, "run");
 	});
 }
+
+for (const saves of [2, 10, 12]) test(`a slow writer cannot hold a command indefinitely with ${saves} saves per refresh`, async (t) => {
+	const time = monotonic();
+	const shared = await sharedState(t, { revision: 199 });
+	const runs = [];
+	const h = await shared.open({
+		sandbox: { performance: time.performance },
+		exec: async () => { runs.push(time.offset); return { code: 0, stdout: "", stderr: "" }; },
+	});
+	await h.start();
+	// With two saves the revision always grows. With more, start from a restore
+	// well below the original revision and let a busy writer advance it.
+	const task = makeTask({ action: "shell", command: "slow", due: -1000 });
+	for (time.offset = 0; time.offset <= 40_000; time.offset += 5000) {
+		const previous = await shared.read();
+		const revision = saves === 2 ? previous.revision + 1 : time.offset === 0 ? 20 : previous.revision + saves;
+		await shared.write({
+			revision, updatedAt: new Date(Date.now() - 2500).toISOString(),
+			tasks: time.offset === 0 ? [task] : previous.tasks,
+		});
+		// The second writer has the disk's clock and saves before our refresh.
+		if (saves === 2) await shared.store.transact(() => {});
+		await h.refresh();
+		await sleep(40);
+		if (runs.length) await h.settle();
+	}
+	assert.equal(runs.length, 1, "the command must run even while the writes continue");
+	assert.ok(runs[0] <= 20_000, "at most one extra refresh after the restore hold");
+});
 
 test("the first state file that another Pi writes does not make commands wait", async (t) => {
 	const runs = [];

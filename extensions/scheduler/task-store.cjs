@@ -10,6 +10,7 @@ const lockfile = require("proper-lockfile");
 const lockfileFs = createRequire(require.resolve("proper-lockfile"))("graceful-fs");
 
 const LOCK_UPDATE_MS = 2_000;
+const LOCK_STALE_MS = 10_000;
 
 // proper-lockfile caches its mtime precision on the fs object with a non-configurable
 // property. Hosts may hand modules out through a Proxy whose reads do not reflect that
@@ -68,7 +69,7 @@ async function withFileLock(file, fn) {
 		// This callback runs on the library's heartbeat, outside our promise chain.
 		// Record ownership loss instead of throwing out of the timer into Pi.
 		onCompromised: (error) => { compromised = error; },
-		stale: 10_000,
+		stale: LOCK_STALE_MS,
 		update: LOCK_UPDATE_MS,
 		retries: { retries: 100, minTimeout: 10, maxTimeout: 100, randomize: true },
 	});
@@ -96,6 +97,7 @@ const commits = globalThis[Symbol.for("pi-scheduler.commits")] ??= { count: 0 };
 
 function createTaskStore(options) {
 	const stateFile = options.stateFile;
+	const contenders = new Map();
 	const sanitize = options.sanitize ?? ((tasks) => tasks);
 	// Can repair the state that a transaction starts from.
 	const prepare = options.prepare ?? (() => {});
@@ -154,7 +156,13 @@ function createTaskStore(options) {
 		const before = commits.count;
 		const snapshot = await readUnlocked();
 		// It may be older than what a transaction reported in the meantime.
-		if (commits.count === before) observe(snapshot);
+		if (commits.count === before) {
+			// A peer may have finished the task, so we will never retry its lock.
+			for (const id of contenders.keys()) {
+				if (!snapshot.tasks.some(task => task.id === id && task.status === "pending")) contenders.delete(id);
+			}
+			observe(snapshot);
+		}
 		return snapshot;
 	}
 
@@ -175,7 +183,33 @@ function createTaskStore(options) {
 		});
 	}
 
-	return { read, transact };
+	// A command holds its own lease across the shell and the final state write.
+	// Never wait for it under the state lock. Keep the heartbeat observation
+	// across refreshes so a dead owner's lock eventually becomes reclaimable.
+	async function tryLockCommand(id, controller) {
+		const file = stateFile + ".run-" + identityOf(id);
+		const fs = contenders.get(id) ?? createLockFs(lockfileFs);
+		let compromised = false;
+		try {
+			const release = await lockfile.lock(file, {
+				fs, realpath: false, retries: 0, stale: LOCK_STALE_MS, update: LOCK_UPDATE_MS,
+				onCompromised() {
+					compromised = true;
+					controller.abort();
+				},
+			});
+			contenders.delete(id);
+			return async () => {
+				if (!compromised) await release();
+			};
+		} catch (error) {
+			if (error.code !== "ELOCKED") throw error;
+			contenders.set(id, fs);
+			return undefined;
+		}
+	}
+
+	return { read, transact, tryLockCommand };
 }
 
 module.exports = { createTaskStore, withFileLock };

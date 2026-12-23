@@ -2,7 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { mkdtemp, mkdir, readFile, rm, rmdir, utimes, writeFile } = require("node:fs/promises");
+const { mkdtemp, mkdir, readFile, readdir, rm, rmdir, utimes, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { dirname, join, resolve } = require("node:path");
 const { spawn } = require("node:child_process");
@@ -331,4 +331,35 @@ test("the store reports every state it sees, except a read that a commit of this
 	const { count } = commits;
 	await store.transact(() => {});
 	assert.equal(commits.count, count + 1);
+});
+
+test("a command lock can be reclaimed after two unchanged heartbeats, and lost ownership aborts the owner", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "pi-scheduler-command-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const stateFile = join(dir, "tasks.json");
+	const store = createTaskStore({ stateFile });
+	const controller = new AbortController();
+	const release = await store.tryLockCommand("id", controller);
+	const [name] = await readdir(dir);
+	const lock = join(dir, name);
+	await rmdir(lock);
+	await new Promise(resolve => setTimeout(resolve, 2500));
+	assert.equal(controller.signal.aborted, true);
+	await release();
+	await mkdir(lock);
+	await utimes(lock, new Date(0), new Date(0));
+	const next = new AbortController();
+	assert.equal(await store.tryLockCommand("id", next), undefined);
+	// A removed task must not leave its old observation on a later retry.
+	const now = performance.now.bind(performance);
+	let ahead = 0;
+	t.mock.method(performance, "now", () => now() + ahead);
+	await store.read();
+	ahead += 4100;
+	assert.equal(await store.tryLockCommand("id", next), undefined);
+	ahead += 4100;
+	await (await store.tryLockCommand("id", next))();
+	assert.equal(next.signal.aborted, false);
+	await rm(dir, { recursive: true });
+	await assert.rejects(store.tryLockCommand("id", next), { code: "ENOENT" });
 });

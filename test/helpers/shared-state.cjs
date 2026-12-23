@@ -71,6 +71,7 @@ async function sharedState(t, state = {}) {
 					createTaskStore(options) {
 						const store = module.createTaskStore(options);
 						return {
+							...store,
 							read: () => (hooks.read ? hooks.read(store) : store.read()),
 							async transact(mutator) {
 								await hooks.beforeTransact?.();

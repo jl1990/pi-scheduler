@@ -136,3 +136,36 @@ test("two processes racing after a crash deliver one saved wake without repeatin
 		assert.equal(await fs.readFile(h.markerFile, "utf8"), "run\n");
 	} finally { await h.close(); }
 });
+
+test("replacing tasks.json cannot start a second copy of a live command or block other tasks", async () => {
+	const h = await createMultiprocessHarness(ROOT);
+	const owner = h.worker("owner");
+	const peer = h.worker("peer");
+	const finish = path.join(h.dir, "finish");
+	try {
+		await owner.call("start");
+		await owner.call("schedule", {
+			action: "shell", schedule: "0.5s", scope: "global", wakeOn: "never",
+			command: shellCommand(h.markerFile) + `; until test -f ${shQuote(finish)}; do sleep 0.05; done`,
+		});
+		const backup = await h.tasks();
+		assert.equal(backup.tasks[0].status, "pending");
+		const runs = () => fs.readFile(h.markerFile, "utf8").catch(() => "");
+		await waitFor(async () => (await runs()).includes("run"), "first command started");
+		// A fresh copy cannot be identified as restored by its timestamps.
+		await fs.writeFile(h.stateFile, JSON.stringify({ ...backup, updatedAt: new Date().toISOString() }));
+		await peer.call("start");
+		await peer.call("schedule", {
+			action: "shell", schedule: "0.1s", scope: "global", wakeOn: "never",
+			command: shellCommand(h.markerFile, "other"),
+		});
+		await waitFor(async () => (await runs()).includes("other"), "unrelated command ran", 3000);
+		assert.equal(await runs(), "run\nother\n");
+		await fs.writeFile(finish, "");
+		await waitFor(async () => (await h.tasks()).tasks.every(task => task.status === "fired"), "both tasks finished");
+		assert.equal(await runs(), "run\nother\n");
+	} finally {
+		await fs.writeFile(finish, "");
+		await h.close();
+	}
+});
