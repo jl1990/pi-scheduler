@@ -68,6 +68,13 @@ async function startLivePi({ beforeBind, persistent = false, extraExtensions = [
 		sessionStartEvent,
 	});
 	session = created.session;
+	// Pi selects a model by itself when a provider key is in the environment.
+	// Turns run through Pi's real agent loop, so block the request itself.
+	let modelRequests = 0;
+	session.agent.streamFunction = () => {
+		modelRequests++;
+		throw new Error("Live tests must not contact a model provider");
+	};
 	await beforeBind?.({ session, stateFile, cwd });
 	await session.bindExtensions(uiContext ? { uiContext } : {});
 	const runner = session.extensionRunner;
@@ -80,6 +87,7 @@ async function startLivePi({ beforeBind, persistent = false, extraExtensions = [
 		session,
 		runner,
 		tools,
+		modelRequests: () => modelRequests,
 		tool(name) {
 			const found = tools.find((tool) => tool.name === name);
 			if (!found) throw new Error(`Pi tool not registered: ${name}`);

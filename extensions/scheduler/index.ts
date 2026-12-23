@@ -26,6 +26,7 @@ const MAX_TIMER_DELAY_MS = 2_147_483_647; // setTimeout's practical max (~24.8 d
 const STATE_REFRESH_INTERVAL_MS = 5_000;
 // The widget shows second-level countdowns, so re-render it as time passes.
 const WIDGET_TICK_INTERVAL_MS = 1_000;
+const SHUTDOWN_SAVE_TIMEOUT_MS = 1_000;
 const DEFAULT_SHELL_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_STORED_OUTPUT_CHARS = 12_000;
 const MAX_PROMPT_OUTPUT_CHARS = 18_000;
@@ -237,6 +238,12 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	const runningShells = new Map<string, { taskId: string; controller: AbortController }>();
 	const abandonedAttempts = new Set<string>();
 	const heldWakes: PendingWake[] = [];
+	// Wakes sent to Pi whose run is not saved yet, and whether their turn started.
+	const unsavedWakes = new Map<string, boolean>();
+	// Saved wakes whose turn started, until the state file says so too.
+	const startedWakes = new Set<string>();
+	let startedWakesSave: Promise<void> | undefined;
+	let startedWakesFailureShown = false;
 	let wakeDrainTimer: ReturnType<typeof setTimeout> | undefined;
 	let drainingHeldWakes = false;
 	let drainRequestedWhileDraining = false;
@@ -502,6 +509,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			reconcile: () => rescheduleAll(generation),
 		});
 		await deliverInterruptedNotices(ctx, generation);
+		void saveStartedWakes(ctx);
 		if ((heldWakes.length > 0 || deferredInterruptedWake) && isSessionActive(ctx, generation) && ctx.isIdle()
 			&& (lastHeldWakeDispatchedAt === undefined || Date.now() - lastHeldWakeDispatchedAt >= STATE_REFRESH_INTERVAL_MS)) {
 			lastHeldWakeDispatchedAt = undefined;
@@ -573,6 +581,88 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		);
 	}
 
+	// Wakes are only sent to an idle session (busy-turn wakes are held), so this
+	// starts a new turn. Never send them as user text: Pi moves queued user
+	// messages into the editor on abort and Alt+Up.
+	//
+	// pi.sendMessage returns nothing, and when Pi fails to prepare the run it
+	// reports the error without telling the extension. Only the message_start
+	// that carries this attempt ID proves the turn started. Until then the wake
+	// is "dispatching"; it is not sent again, since it may still start.
+	function sendWake(
+		attemptId: string,
+		content: string,
+		details?: Record<string, any>,
+		options: Parameters<ExtensionAPI["sendMessage"]>[1] = { triggerTurn: true, deliverAs: "followUp" },
+	): void {
+		unsavedWakes.set(attemptId, false);
+		try {
+			recordMessage(content, { ...details, attemptId }, options);
+		} catch (error) {
+			unsavedWakes.delete(attemptId);
+			throw error;
+		}
+	}
+
+	// Call inside the transaction that saves a sent wake: a turn that starts
+	// later finds the saved entry and confirms it in a transaction of its own.
+	function takeSentWakeDisposition(attemptId: string): "delivered" | "dispatching" {
+		const started = unsavedWakes.get(attemptId);
+		unsavedWakes.delete(attemptId);
+		return started ? "delivered" : "dispatching";
+	}
+
+	function confirmWakeStarted(attemptId: string, ctx: ExtensionContext): void {
+		if (unsavedWakes.has(attemptId)) {
+			unsavedWakes.set(attemptId, true);
+			return;
+		}
+		// Not awaited, so the turn does not wait for the store lock.
+		startedWakes.add(attemptId);
+		void saveStartedWakes(ctx);
+	}
+
+	// A start that cannot be saved stays in startedWakes, and the refresh loop
+	// and shutdown try again. Callers share one attempt, because each can wait
+	// for the store lock until it gives up. As with interrupted notices, leave
+	// snapshot reconciliation to refreshFromStore.
+	function saveStartedWakes(ctx: ExtensionContext): Promise<void> {
+		if (startedWakes.size === 0) return Promise.resolve();
+		startedWakesSave ??= runInBackground(async () => {
+			try {
+				while (startedWakes.size > 0) {
+					const attemptIds = [...startedWakes];
+					await store.transact((current: ScheduledTask[]) => {
+						for (const task of current) {
+							for (const run of [task.result, ...(task.history ?? [])]) {
+								if (attemptIds.includes(run?.attemptId) && run.wakeDisposition === "dispatching") run.wakeDisposition = "delivered";
+							}
+						}
+					});
+					for (const attemptId of attemptIds) startedWakes.delete(attemptId);
+				}
+				startedWakesFailureShown = false;
+			} catch (error) {
+				if (startedWakesFailureShown) return;
+				startedWakesFailureShown = true;
+				throw error;
+			} finally {
+				startedWakesSave = undefined;
+			}
+		}, ctx, sessionGeneration, "Failed to record scheduled wake delivery");
+		return startedWakesSave;
+	}
+
+	// Pi waits for shutdown handlers, so a locked store must not hold up quitting.
+	async function saveStartedWakesBeforeShutdown(ctx: ExtensionContext): Promise<void> {
+		let deadline: ReturnType<typeof setTimeout> | undefined;
+		await Promise.race([
+			saveStartedWakes(ctx),
+			new Promise((resolve) => { deadline = setTimeout(resolve, SHUTDOWN_SAVE_TIMEOUT_MS); }),
+		]);
+		clearTimeout(deadline);
+	}
+
 	function canDeliverWakeNow(ctx: ExtensionContext, duringDrain = false): boolean {
 		return ctx.isIdle() && heldWakes.length === 0 && (duringDrain || (!drainingHeldWakes && !wakeDrainTimer));
 	}
@@ -584,6 +674,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		wakeError?: string,
 	): Promise<void> {
 		await transactTasks((current, wakes) => {
+			if (wakeDisposition === "dispatching") wakeDisposition = takeSentWakeDisposition(attemptId);
 			removeWake(wakes, attemptId);
 			const persisted = current.find((candidate) => candidate.id === taskId);
 			const historyEntry = persisted?.history?.find((entry: any) => entry.attemptId === attemptId);
@@ -692,11 +783,10 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			while (heldWakes.length > 0 && isSessionActive(ctx, generation) && ctx.isIdle()) {
 				// Session changes empty the queue, so every held wake is from this generation.
 				const next = heldWakes.shift()!;
-				let disposition = "delivered";
+				let disposition = "dispatching";
 				let wakeError: string | undefined;
 				try {
-					if (next.action === "message") recordMessage(next.content, next.details, { triggerTurn: true });
-					else sendAgentPrompt(ctx, next.content, next.details);
+					sendWake(next.attemptId, next.content, next.details, next.action === "message" ? { triggerTurn: true } : undefined);
 					delivered = true;
 					lastHeldWakeDispatchedAt = Date.now();
 				} catch (error: any) {
@@ -723,13 +813,6 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				scheduleWakeDrain(ctx, generation);
 			}
 		}
-	}
-
-	// Wakes are only sent to an idle session (busy-turn wakes are held above), so
-	// this starts a new turn. Never send them as user text: Pi moves queued user
-	// messages into the editor on abort and Alt+Up.
-	function sendAgentPrompt(_ctx: ExtensionContext, prompt: string, details?: Record<string, any>): void {
-		recordMessage(prompt, details, { triggerTurn: true, deliverAs: "followUp" });
 	}
 
 	async function deliverInterruptedNotices(ctx: ExtensionContext, generation: number, duringDrain = false): Promise<void> {
@@ -801,36 +884,50 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 					"The scheduler did not receive a result before the execution was interrupted. The command was not retried and may already have had effects.",
 				].join("\n");
 				if (instruction) {
-					sendAgentPrompt(ctx, `${message}\n\nFollow-up instruction:\n${instruction}`);
+					sendWake(attemptId, `${message}\n\nFollow-up instruction:\n${instruction}`);
 					lastHeldWakeDispatchedAt = Date.now();
 				} else {
 					recordMessage(message, undefined, { triggerTurn: false });
 				}
-				return { id: task.id, attemptId, disposition: instruction ? "delivered" : "notified" };
+				return { id: task.id, attemptId, disposition: instruction ? "dispatching" : "notified" };
 			} catch (error: any) {
 				return { id: task.id, attemptId, disposition: "failed", error: String(error?.message ?? error).slice(0, 1000) };
 			}
 		});
-		await store.transact((current: ScheduledTask[]) => {
+		const started: string[] = [];
+		const saved = store.transact((current: ScheduledTask[]) => {
 			for (const { id, attemptId, disposition, error } of outcomes) {
 				const task = current.find((candidate) => candidate.id === id);
 				const entry = task?.history?.find((run: any) => run.attemptId === attemptId);
 				// Only reachable if another process finished this notice while we were sending.
 				/* node:coverage ignore next */
 				if (entry?.wakeDisposition !== "dispatching") continue;
-				entry.wakeDisposition = disposition;
+				const outcome = disposition === "dispatching" ? takeSentWakeDisposition(attemptId) : disposition;
+				if (outcome === "delivered") started.push(attemptId);
+				entry.wakeDisposition = outcome;
 				if (error) entry.wakeError = error;
 				if (task?.result?.attemptId === attemptId) {
-					task.result.wakeDisposition = disposition;
+					task.result.wakeDisposition = outcome;
 					if (error) task.result.wakeError = error;
 				}
 			}
 		});
+		try {
+			await saved;
+		} catch (error) {
+			// The claim already saved these as dispatching, so their start can be
+			// confirmed without this transaction.
+			for (const { attemptId } of outcomes) {
+				if (started.includes(attemptId) || takeSentWakeDisposition(attemptId) === "delivered") startedWakes.add(attemptId);
+			}
+			throw error;
+		}
 	}
 
 	async function executeTask(
 		task: ScheduledTask,
 		ctx: ExtensionContext,
+		attemptId: string,
 		signal?: AbortSignal,
 	): Promise<Record<string, any>> {
 		if (task.action === "notify") {
@@ -845,8 +942,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				return { ok: true, delivered: "prompt", wakeReason: "prompt", wakeDisposition: "pending" };
 			}
 			const prompt = `${scheduledPromptHeader(task)}${task.prompt}`;
-			sendAgentPrompt(ctx, prompt);
-			return { ok: true, delivered: "prompt", wakeReason: "prompt", wakeDisposition: "delivered" };
+			sendWake(attemptId, prompt);
+			return { ok: true, delivered: "prompt", wakeReason: "prompt", wakeDisposition: "dispatching" };
 		}
 
 		if (task.action === "message") {
@@ -855,8 +952,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			if (triggerTurn && !canDeliverWakeNow(ctx)) {
 				return { ok: true, delivered: "message", triggerTurn: true, wakeReason: "message", wakeDisposition: "pending" };
 			}
-			recordMessage(`⏰ ${message}`, { task }, { triggerTurn });
-			return { ok: true, delivered: "message", triggerTurn, wakeReason: "message", wakeDisposition: triggerTurn ? "delivered" : "not-requested" };
+			if (triggerTurn) sendWake(attemptId, `⏰ ${message}`, { task }, { triggerTurn });
+			else recordMessage(`⏰ ${message}`, { task });
+			return { ok: true, delivered: "message", triggerTurn, wakeReason: "message", wakeDisposition: triggerTurn ? "dispatching" : "not-requested" };
 		}
 
 		// Actions are validated on create and load, so only shell is left here.
@@ -963,7 +1061,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			let result: Record<string, any>;
 			try {
 				updateStatus(ctx);
-				result = controller?.signal.aborted ? { ok: false } : await executeTask(task, ctx, controller?.signal);
+				result = controller?.signal.aborted ? { ok: false } : await executeTask(task, ctx, attemptId, controller?.signal);
 			} finally {
 				runningShells.delete(attemptId);
 			}
@@ -974,6 +1072,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			let wakeRequested = false;
 			let wake: PendingWake | undefined;
 			await transactTasks((current, wakes) => {
+				if (result.wakeDisposition === "dispatching") result.wakeDisposition = takeSentWakeDisposition(attemptId);
 				const persisted = current.find((candidate) => candidate.id === taskId);
 				if (persisted?.runOwner?.attemptId !== attemptId) return;
 				const owner = {
@@ -1035,7 +1134,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				core.markScheduledTaskCompleted(current, persisted.id, new Date(), result, { ok: result.ok !== false });
 			});
 			// Publish only after completion and the replayable payload commit together.
-			let wakeDelivered = false;
+			let wakeSent = false;
 			if (wake) {
 				if (!isSessionActive(ctx, generation)) {
 					await persistWakeDisposition(taskId, attemptId, "session-suppressed");
@@ -1046,16 +1145,16 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 					return;
 				}
 				try {
-					sendAgentPrompt(ctx, wake.content, wake.details);
-					result.wakeDisposition = "delivered";
-					wakeDelivered = true;
+					sendWake(attemptId, wake.content, wake.details);
+					result.wakeDisposition = "dispatching";
+					wakeSent = true;
 				} catch (error: any) {
 					result.wakeDisposition = "failed";
 					result.wakeError = String(error?.message ?? error).slice(0, 1000);
 				}
 				await persistWakeDisposition(taskId, attemptId, result.wakeDisposition, result.wakeError);
 			}
-			if (publishShellResult && !wakeDelivered && (!quietShellResult || Boolean(wake)) && isSessionActive(ctx, generation)) {
+			if (publishShellResult && !wakeSent && (!quietShellResult || Boolean(wake)) && isSessionActive(ctx, generation)) {
 				void runInBackground(() => recordMessage(shellFinishedText(taskId, result, task!), { task, result }),
 					ctx, generation, `Failed to display scheduled command ${taskId} result`);
 			} else if (publishShellResult && !wake && outcomeNotice && ctx.hasUI && isSessionActive(ctx, generation)) {
@@ -1158,14 +1257,21 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			return renderShellWakeMessage(message, options, theme);
 		}
 		let text = `${theme.fg("accent", theme.bold("scheduled"))} ${message.content}`;
-		if (options.expanded && message.details) {
-			text += `\n${theme.fg("dim", JSON.stringify(message.details, null, 2))}`;
-		}
+		// These only link the message to its run.
+		const details = JSON.stringify(message.details ?? {}, (key, value) =>
+			["attemptId", "runAttemptId", "runOwner"].includes(key) ? undefined : value, 2);
+		if (options.expanded && details !== "{}") text += `\n${theme.fg("dim", details)}`;
 		return new Text(text, 0, 0);
 	});
 
 	pi.on("agent_start", () => {
 		lastHeldWakeDispatchedAt = undefined;
+	});
+
+	pi.on("message_start", (event, ctx) => {
+		const message: any = event.message;
+		if (message.role !== "custom" || message.customType !== "scheduled-task" || !message.details?.attemptId) return;
+		confirmWakeStarted(message.details.attemptId, ctx);
 	});
 
 	for (const eventName of ["agent_settled", "agent_end", "session_compact", "session_compact_failed"] as const) {
@@ -1246,6 +1352,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				console.error(`Failed to mark held scheduled wakes suppressed on shutdown: ${error?.message ?? String(error)}`);
 			}
 		}
+		await saveStartedWakesBeforeShutdown(ctx);
 		// Last, so the teardown above stays synchronous: a reload starts a new
 		// store with its own queue, and it must read the last click.
 		await widgetStore.flush();

@@ -24,10 +24,7 @@ test("installed Pi holds the owner's interrupted shell follow-up until idle", op
 				throw new Error(`Scheduler sent a user message: ${text}`);
 			});
 			t.mock.method(session, "sendCustomMessage", async (message, options) => {
-				if (!busy && options?.triggerTurn) {
-					delivered.push({ text: message.content, options });
-					return;
-				}
+				if (!busy && options?.triggerTurn) delivered.push({ text: message.content, options });
 				return origSendCustomMessage(message, options);
 			});
 			const task = core.createScheduledTask({

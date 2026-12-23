@@ -14,13 +14,15 @@ Pi is discovered from `pi` on PATH. Set `PI_SCHEDULER_PI_PACKAGE` to its package
 
 The live tests load the extension through Pi, inspect its registered schemas, and execute scheduled shell commands including a timeout and cancellation of a real process. They use isolated temporary state and never call a model provider. They are explicitly skipped unless enabled.
 
-`test/live-wake-invariant.test.cjs` drives real Pi turns: a turn is held busy, a scheduled wake fires, the turn is aborted (Pi's Esc handler) or the queue is edited (Alt+Up), and the test checks that scheduler text never enters Pi's queues or the editor and reaches the model exactly once after the session settles. It also loads `test/fixtures/retry-after-settle.ts`, an extension that retries a turn after awaiting in `agent_settled`. Only the model call is replaced (`agent.prompt` records the messages); no provider is contacted, and no patched Pi build is needed.
+`test/live-wake-invariant.test.cjs` drives real Pi turns: a turn is held busy, a scheduled wake fires, the turn is aborted (Pi's Esc handler) or the queue is edited (Alt+Up), and the test checks that scheduler text never enters Pi's queues or the editor and reaches the model exactly once after the session settles. It also loads `test/fixtures/retry-after-settle.ts`, an extension that retries a turn after awaiting in `agent_settled`. `agent.prompt` is wrapped to record the messages and hold the first turn, but Pi's own agent loop still runs. `startLivePi` blocks the model request, so no provider is contacted even with a provider key in the environment, and no patched Pi build is needed.
+
+`test/live-wake-confirmation.test.cjs` pauses Pi while it prepares a run, then lets it start or makes it fail, and checks that a wake is `delivered` only once its turn starts. `pi.sendMessage` returns normally in both cases.
 
 `test/live-widget-session-switch.test.cjs` opens a new Pi session over the same state for `/new` and `/reload`, as Pi does with a new extension instance each time, and checks that the widget mode follows the live choice on a switch and `PI_SCHEDULER_WIDGET` on a reload. The unit harness reuses one instance, so it cannot show this.
 
 `test/live-widget-mouse.test.cjs` mounts the scheduled-actions widget in real pi-tui containers, clicks it through them, and checks that its lines fit the terminal width.
 
-The unit harness fails any test in which the scheduler sends a user message: wakes must always be custom `scheduled-task` messages.
+The unit harness fails any test in which the scheduler sends a user message: wakes must always be custom `scheduled-task` messages. It emits `message_start` for each wake, as Pi does when a turn starts; set `runtime.startsTurns = false` to reproduce a run that Pi rejects without telling the extension.
 
 ## Coverage
 

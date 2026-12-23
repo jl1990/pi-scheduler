@@ -90,7 +90,7 @@ Use `successPrompt` or `failurePrompt` for outcome-specific instructions, or `fo
 
 Recurring (`interval` and `cron`) shell tasks with `wakeOn` other than `always` run quietly by default: neither the start notification nor the non-waking completion message is emitted, so repeated polling runs do not grow session context or scrollback. One-shot (`once`) tasks keep both notices by default, since their single completion message is the only report of how the command finished. Run history (`list_scheduled_tasks` with `includeHistory: true`, which shows each run's exit code), the scheduler widget, and waking runs are unaffected. When a quiet run that does not wake the agent changes outcome, the scheduler shows a UI-only notification that never enters the session: a warning when the command starts failing (with its exit code; informational for `wakeOn: "success"`, where failing is the waiting state) and an informational notice when it passes again. A first run is reported only if it fails, and runs with an unchanged outcome stay silent. Pass `quiet: false` to opt back into start and completion notices, or `quiet: true` on a `wakeOn: "always"` task to suppress the start notification.
 
-When a wake fires while the agent is busy, the scheduler holds it until the turn settles and the session is idle rather than pushing it into Pi's follow-up queue, so aborting a turn (Esc or `ctx.abort()`) or editing queued drafts with Alt+Up cannot move a scheduled wake into the input editor or discard it. Held wakes are recorded as `pending` until handed to an idle session. A clean shutdown or session switch discards the held wakes and marks them `session-suppressed`. If the scheduler cannot save that suppression before Pi exits, the wake is delivered when the session resumes.
+When a wake fires while the agent is busy, the scheduler holds it until the turn settles and the session is idle rather than pushing it into Pi's follow-up queue, so aborting a turn (Esc or `ctx.abort()`) or editing queued drafts with Alt+Up cannot move a scheduled wake into the input editor or discard it. Held wakes are recorded as `pending` until sent to an idle session. A clean shutdown or session switch discards the held wakes and marks them `session-suppressed`. If the scheduler cannot save that suppression before Pi exits, the wake is delivered when the session resumes.
 
 For sessions with a session file, the scheduler saves pending wakes in `tasks.json` in the same transaction as the completed run. This includes shell results awaiting dispatch, prompts held while busy, and held messages that trigger a turn. The queue retains the original content, including any shell output in the wake, independently of the ten-entry run history. Sessions without a session file keep held wakes in memory only. The scheduler writes `tasks.json` readable only by your user, because it holds prompts and command output.
 
@@ -110,7 +110,14 @@ Cancelling, disabling, or removing a running shell task requests a stop through 
 
 Pi's executor signals the direct shell process; commands that launch separate subprocesses can leave those subprocesses running. Stopping cannot undo side effects that have already happened. An expiry deadline still prevents new starts rather than stopping an in-flight command.
 
-Completed runs keep a compact history of the latest 10 attempts (timestamps, duration, outcome, and wake disposition). Use `list_scheduled_tasks` with `includeHistory: true` (and optionally `id`) to inspect it; the default listing remains compact. `delivered` means a wake was submitted to an idle Pi session, not that an agent turn finished; `pending` means delivery is still waiting (for a busy turn to end or for an interrupted task's owning session to return).
+Completed runs keep a compact history of the latest 10 attempts (timestamps, duration, outcome, and wake disposition). Use `list_scheduled_tasks` with `includeHistory: true` (and optionally `id`) to inspect it; the default listing remains compact. The wake dispositions that track delivery are:
+
+- `pending`: delivery is still waiting, for a busy turn to end or for an interrupted task's owning session to return.
+- `dispatching`: the wake was sent to an idle session, but Pi has not confirmed that its turn started. It normally becomes `delivered` moments later. Pi does not tell extensions when it rejects a send, so a wake that stays `dispatching` probably never reached the agent. It is not sent again, because the scheduler cannot rule out that it did.
+- `delivered`: Pi started a turn with the wake. This does not mean that the model answered or that the turn finished.
+- `failed`: Pi refused the wake immediately; the history includes the error. If a prompt or message task is sent directly, without waiting, the run itself is recorded as an error instead.
+
+Versions up to 0.11.1 recorded `delivered` as soon as the wake was sent.
 
 ```text
 /schedules                       # active tasks
@@ -149,7 +156,7 @@ Set `PI_SCHEDULER_WIDGET` to `collapsed`, `expanded`, or `off` (case-insensitive
 
 Interrupted executions are recorded as failed: one-shot tasks are not retried, while recurring tasks are rescheduled. For an interrupted one-shot shell attempt, `wakeOn: "failure"` or `"always"` queues a follow-up for the persisted Pi session that actually ran it (even for `cwd` and `global` tasks). If another session recovers the task first, the follow-up stays pending until its owner returns. It uses `failurePrompt`, then `followUpPrompt`, then the default instruction. If the policy does not wake the agent (`never`, `success`, or `change`), the owner instead gets a message in the session without starting a turn, recorded as `wake=notified` in task history. An interruption is not evidence of success or of a changed result. No message is sent when the execution owner cannot be identified.
 
-The follow-up reports an unknown command outcome, not a confirmed exit code or termination. Delivery is attempted at most once: if Pi exits during dispatch, history may remain at `wake=dispatching` rather than risking a duplicate wake. Shell commands run with your local user permissions.
+The follow-up reports an unknown command outcome, not a confirmed exit code or termination. Delivery is attempted at most once: if Pi exits during dispatch or rejects the send, history remains at `wake=dispatching` rather than risking a duplicate wake. Shell commands run with your local user permissions.
 
 ## Development
 
