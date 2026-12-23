@@ -99,10 +99,13 @@ function createProcessTable(fs = require("node:fs")) {
 			const { pid, start } = readStat("self");
 			// This /proc is of another PID namespace.
 			if (pid !== process.pid) return { pid: process.pid };
+			const machine = read("/etc/machine-id");
+			// An image leaves it empty until its first start.
+			if (!/^[0-9a-f]{32}$/.test(machine)) return { pid: process.pid };
 			// PIDs and start times only mean the same in the same namespaces of one
 			// computer. Containers and computers can share the state file.
 			const place = [
-				read("/etc/machine-id"), read("/proc/sys/kernel/hostname"),
+				machine, read("/proc/sys/kernel/hostname"),
 				fs.statSync("/proc/self/ns/pid").ino, fs.statSync("/proc/self/ns/time", { throwIfNoEntry: false })?.ino,
 			];
 			const host = createHash("sha256").update(JSON.stringify(place)).digest("hex");

@@ -104,7 +104,7 @@ test("the state file keeps the process of an owner", async (t) => {
 
 // A computer as the scheduler sees it. This process is alive, and its PID has been used before.
 const FILES = {
-	"/etc/machine-id": "machine\n",
+	"/etc/machine-id": `${"a".repeat(32)}\n`,
 	"/proc/sys/kernel/hostname": "laptop\n",
 	"/proc/sys/kernel/random/boot_id": "this boot\n",
 	"/proc/self/stat": `${process.pid} (a) b (c)) S ${"0 ".repeat(18)}500 0 0\n`,
@@ -164,7 +164,7 @@ test("containers and computers do not share an identity", () => {
 	const host = (...args) => computer(...args).processIdentity.host;
 	const others = [
 		host(),
-		host({ "/etc/machine-id": "another\n" }),
+		host({ "/etc/machine-id": `${"b".repeat(32)}\n` }),
 		host({ "/proc/sys/kernel/hostname": "another\n" }),
 		host({}, { "/proc/self/ns/pid": 9 }),
 		// The start of a process also depends on the time namespace. Old kernels have none.
@@ -172,6 +172,11 @@ test("containers and computers do not share an identity", () => {
 		host({}, { "/proc/self/ns/time": undefined }),
 	];
 	assert.equal(new Set(others).size, others.length);
+});
+
+test("an empty machine ID names no computer", () => {
+	// Containers made from one image can share it with their host name.
+	for (const id of ["", "\n", "uninitialized\n"]) assert.deepEqual(computer({ "/etc/machine-id": id }).processIdentity, { pid: process.pid });
 });
 
 test("a /proc of another PID namespace is not used", () => {
