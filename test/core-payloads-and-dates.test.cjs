@@ -405,8 +405,11 @@ test("a zone before a date is read like one after its time", () => {
 	assert.deepEqual(readAt("Sat UTC 2027-12-25 10:00 :: call mom"), ["2027-12-25T10:00:00.000Z", "call mom"]);
 	assert.deepEqual(readAt("2027-12-25 UTC 10:00 :: call mom"), ["2027-12-25T10:00:00.000Z", "call mom"]);
 	for (const text of ["EST 2027-12-25 10:00 UTC", "UTC 2027-12-25 10:00 -0500", "+5:30 2027-12-25 10:00 -05:00"]) assert.throws(() => core.parseWhen(text, NOW), /Could not parse/, text);
-	// Not midnight, with "4pm" in the payload.
-	for (const zone of ["-5:45", "UTC-5:45", "UTC -5:45", "UTC"]) for (const date of ["May 29 2042", "2042-05-29"]) assert.throws(() => core.splitScheduleCommand(`${zone} ${date} 4pm call mom`, NOW), `${zone} ${date}`);
+	for (const [zone, offset] of [["UTC-3:15", "-03:15"], ["+01:00", "+01:00"], ["-0615", "-06:15"], ["UTC", "Z"], ["GMT -3:45", "-03:45"]]) for (const [hour, time] of [["4am", "04:00"], ["4 pm", "16:00"], ["12 a.m.", "00:00"]]) for (const date of ["Jun 25 2042", "2042-06-25", "25 Jun 2042"]) {
+		assert.deepEqual(readAt(`${zone} ${date} ${hour} call mom`), [new Date(`2042-06-25T${time}:00${offset}`).toISOString(), "call mom"], `${zone} ${date} ${hour}`);
+	}
+	for (const [time, iso] of [["9:30:15 PM", "21:30:15.000"], ["9:30:15.5 pm", "21:30:15.500"], ["11:05 am", "11:05:00.000"]]) assert.deepEqual(readAt(`UTC 2027-12-25 ${time} call mom`), [`2027-12-25T${iso}Z`, "call mom"]);
+	assert.throws(() => core.parseWhen("UTC 2027-12-25", NOW), /Could not parse/, "midnight there or here");
 });
 
 test("an offset between a clock time and a date does not hide the date", () => {
@@ -425,7 +428,7 @@ test("a number that cannot be an offset stays in the payload", () => {
 	for (const payload of ["-375 calories", "+999 votes", "+1530 points", "-9900 balance", "+15:00 left"]) for (const start of ["10:00 Dec 25 2027", "Dec 25 2027 10:00", "2027-12-25 10:00", "10:00 2027-12-25"]) {
 		assert.deepEqual(readAt(`${start} ${payload}`), [localIso(2027, 11, 25, 10), payload]);
 	}
-	for (const zone of ["-0:30", "+05:30", "GMT-3"]) for (const payload of ["-330 calories", "+5 votes", "-05:00 shift"]) {
+	for (const zone of ["-0:30", "+05:30", "GMT-3"]) for (const payload of ["-330 calories", "+5 votes"]) {
 		const read = readAt(`2027-12-25 10:00 ${zone} ${payload}`);
 		assert.deepEqual(read, [new Date(`Dec 25 2027 10:00 ${zone}`).toISOString(), payload]);
 	}
@@ -452,13 +455,20 @@ test("an offset or a comma between a date and its time does not hide the time", 
 	assert.equal(core.splitScheduleCommand("Dec 25 2027 -9 degrees", NOW).payload, "-9 degrees");
 });
 
-test("a zone after an offset belongs to the payload", () => {
-	for (const date of ["2027-12-25 10:00", "Dec 25 2027 10:00", "10:00 2027-12-25"]) for (const offset of ["-05:00", "+5:30", "-9", "GMT-3"]) for (const payload of ["EST call", "Z index fix", "UTC sync"]) {
-		assert.deepEqual(readAt(`${date} ${offset} ${payload}`), [new Date(`Dec 25 2027 10:00 ${offset}`).toISOString(), payload]);
+test("a second zone is never read or dropped without an error", () => {
+	for (const start of ["2027-12-25 10:00 -05:00", "Dec 25 2027 10:00 +5:30", "10:00 2027-12-25 -9", "2027-12-25 10:00 GMT-3", "12/25/2027 10:00-12:00", "10:00-11:00 2027-12-25"]) {
+		for (const zone of ["EST", "UTC", "GMT+2", "-0415"]) {
+			assert.throws(() => core.parseWhen(`${start} ${zone}`, NOW), /Could not parse/, `${start} ${zone}`);
+			assert.throws(() => core.splitScheduleCommand(`${start} ${zone} call`, NOW), /put '::' before the payload/, `${start} ${zone}`);
+			assert.equal(core.splitScheduleCommand(`${start} :: ${zone} call`, NOW).payload, `${zone} call`);
+		}
 	}
-	assert.throws(() => core.parseWhen("2027-12-25 10:00 -05:00 EST", NOW), /Could not parse/);
-	// Date.prototype.toString names the zone twice.
-	assert.equal(core.parseWhen("Sat Dec 25 2027 10:00:00 GMT-0800 (PST)", NOW).dueAtMs, Date.UTC(2027, 11, 25, 18));
+	assert.throws(() => core.parseWhen("+01:00 2027-12-25 9:00 PM UTC", NOW), /Could not parse/);
+	assert.equal(core.splitScheduleCommand("2027-12-25 10:00 -9 Z index fix", NOW).payload, "Z index fix");
+	// Date.prototype.toString names the zone twice, and so does Go for UTC.
+	for (const [text, hour] of [["Sat Dec 25 2027 10:00:00 GMT-0800 (PST)", 18], ["2027-12-25 10:00:00 +0000 UTC", 10], ["Sat Dec 25 10:00 +0000 UTC 2027", 10], ["10:00 PM +00:00 GMT 25 Dec 2027", 22]]) {
+		assert.equal(core.parseWhen(text, NOW).dueAtMs, Date.UTC(2027, 11, 25, hour), text);
+	}
 });
 
 test("a time that a clock change moves to the next day is still a time of the day that was written", (t) => {

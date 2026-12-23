@@ -272,11 +272,13 @@ function writtenDate(input) {
 }
 
 function parseAbsoluteMs(text) {
-	let input = text.replace(/^(?:on|at) (?!\d{4}$)/i, "");
+	// Go writes UTC as "+0000 UTC".
+	let input = text.replace(/^(?:on|at) (?!\d{4}$)/i, "").replace(/ ?[+-]00:?00 (?=(?:utc|gmt|z)\b)/i, " ");
 	const [zoneFirst, before = ""] = FIRST_ZONE.exec(input) ?? [];
 	if (zoneFirst) {
-		const rest = before + input.slice(zoneFirst.length);
-		if (!/:\d/.test(rest)) return Number.NaN;
+		// It needs the minutes of a time before a zone.
+		const rest = (before + input.slice(zoneFirst.length)).replace(/(?<![:.\d])(\d{1,2}) ?(?=[ap]m\b)/i, "$1:00 ");
+		if (!/:\d/.test(rest) || withoutZone(rest) !== rest) return Number.NaN;
 		input = `${rest} ${zoneFirst.slice(before.length).replace(/,? $/, "")}`;
 	}
 	// Date.parse reads bare ISO dates (YYYY, YYYY-MM, YYYY-MM-DD) as UTC
@@ -532,7 +534,7 @@ function splitScheduleCommand(args, nowValue = new Date()) {
 			// "10:00 am, call" and "17:00 PM review" run at the right time anyway.
 			const changesHour = meridiem && !/\d\s*[ap](?:m|\. ?m)\b/i.test(bestMatch.schedule)
 				&& (/p/i.test(meridiem) ? Number(hour) < 12 : Number(hour) === 12);
-			const unread = changesHour || (hasTime && LEADING_ZONE.test(start) && withoutZone(bestMatch.schedule) === bestMatch.schedule);
+			const unread = changesHour || (hasTime && LEADING_ZONE.test(start));
 			if (unread) {
 				throw new Error(`"${bestMatch.schedule}" is followed by ${start.split(" ")[0]}, which was not read as part of the time; put '::' before the payload, and write the time as in YYYY-MM-DD HH:MM`);
 			}
