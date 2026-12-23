@@ -294,7 +294,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	let launching = false;
 	// Set when a shutdown leaves unsent wakes for the next instance to recover.
 	let keepUnsentWakes = false;
-	const store = createTaskStore({ stateFile: STATE_FILE, sanitize: core.sanitizeTasks });
+	const store = createTaskStore({ stateFile: STATE_FILE, sanitize: core.sanitizeTasks, observe: followAttempts });
 	const widgetStore = createWidgetStore({ stateFile: STATE_FILE });
 
 	function isSessionActive(ctx: ExtensionContext, generation = sessionGeneration): boolean {
@@ -307,18 +307,28 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	}
 
 	function installSnapshot({ tasks: nextTasks, revision, identity }: { tasks: ScheduledTask[]; revision: number; identity: string }): void {
-		const restored = revision <= installed.revision && identity !== installed.identity;
-		const first = installed.revision < 0;
 		tasks = nextTasks;
 		installed = { revision, identity };
+	}
+
+	// Stops the commands of this process that the state no longer lets run. The
+	// store calls it with every state it sees, in order.
+	function followAttempts({ tasks: current, revision }: { tasks: ScheduledTask[]; revision: number }): void {
 		for (const [attemptId, attempt] of coordination.liveAttempts) {
-			if (attempt.stateFile !== STATE_FILE) continue;
-			const task = tasks.find((candidate) => candidate.id === attempt.taskId);
-			// A restored file counts revisions from a lower number. A command that it
-			// does not list any more is left to finish.
-			if ((restored || (first && revision < attempt.revision)) && attempt.revision !== Infinity) attempt.revision = task?.runOwner?.attemptId === attemptId ? revision : Infinity;
-			// Another instance's attempt can be newer than this snapshot.
-			if (revision >= attempt.revision && shellAttemptStopped(task, attemptId)) attempt.controller.abort();
+			if (attempt.stateFile !== STATE_FILE || attempt.finished) continue;
+			const task = current.find((candidate) => candidate.id === attempt.taskId);
+			if (task?.runOwner?.attemptId === attemptId) {
+				attempt.listedAt = revision;
+				if (shellAttemptStopped(task, attemptId)) attempt.controller.abort();
+				continue;
+			}
+			// Not listed since an earlier revision: the task was removed, or another
+			// process ended the attempt, which leaves it in the history. Otherwise the
+			// state is from before the claim, or was restored from a backup, and the
+			// command is left to finish.
+			const ended = task ? task.history?.some((run) => run.attemptId === attemptId) : revision > (attempt.listedAt ?? Infinity);
+			if (ended) attempt.controller.abort();
+			else attempt.listedAt = undefined;
 		}
 	}
 
@@ -1135,9 +1145,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 
 		firing.add(taskId);
 		const attemptId = randomUUID();
-		// Listed before the claim is visible to others. The revision says from which
-		// snapshot on the attempt can be stopped; Infinity means not running yet, or not any more.
-		const attempt = { stateFile: STATE_FILE, taskId, controller: new AbortController(), revision: Infinity, claimed: false };
+		// Listed before the claim is visible to others. listedAt is the last revision
+		// that was seen to list the attempt.
+		const attempt = { stateFile: STATE_FILE, taskId, controller: new AbortController(), listedAt: undefined, claimed: false, finished: false };
 		coordination.liveAttempts.set(attemptId, attempt);
 		let task: ScheduledTask | undefined;
 		let fallbackCwd: string | undefined;
@@ -1192,15 +1202,15 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				return false;
 			}
 
-			attempt.revision = installed.revision;
 			const { signal } = attempt.controller;
+			// Do not even start it when a newer state does not list the attempt.
 			if (shellAttemptStopped(tasks.find((candidate) => candidate.id === taskId), attemptId)) attempt.controller.abort();
 			let result: Record<string, any>;
 			try {
 				updateStatus(ctx);
 				result = task.action === "shell" && signal.aborted ? { ok: false } : await executeTask(task, ctx, attemptId, signal);
 			} finally {
-				attempt.revision = Infinity;
+				attempt.finished = true;
 			}
 			result.attemptId = attemptId;
 			let publishShellResult = false;

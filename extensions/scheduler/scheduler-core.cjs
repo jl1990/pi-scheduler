@@ -204,8 +204,13 @@ const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "
 const MONTH = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
 const WEEKDAY = "(?:mon|tues?|wed(?:nes|s)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?";
 const DATE_WORD = new RegExp(`^(?:${MONTH}|${WEEKDAY}|am|pm|t|z|utc|gmt|[ecmp][sd]t)$`);
-// A payload that starts with a date, or with a time.
-const LEADING_DATE = new RegExp(`^(?:on )?(?:${WEEKDAY},? )?(?:\\d{4}([-/.])\\d{1,2}\\1\\d{1,2}|\\d{1,2}([-/.])\\d{1,2}\\2\\d{4}|\\d{1,2}([-/])\\d{1,2}\\3\\d{2}|${MONTH}\\.? \\d{1,2}(?:st|nd|rd|th)?|\\d{1,2}(?:st|nd|rd|th)? ${MONTH}\\b)(?![\\d:])`, "i");
+// A payload that starts with a date, or with a time, once its spaces are compact.
+const ORDINAL = "\\d{1,2}(?:st|nd|rd|th)?";
+// Without spaces it is only a date with its year: "MAR-12" and "dec2bin" are not.
+const MONTH_DAY = `${MONTH}\\.? ${ORDINAL}|${MONTH}[-/.]?${ORDINAL}(?:,? |[-/.])\\d{4}|\\d{4}[-/. ]?${MONTH}[-/. ]?${ORDINAL}`;
+const DAY_MONTH = `${ORDINAL} (?:of )?${MONTH}(?![a-z])|${ORDINAL}[-/.]?${MONTH}(?:,? |[-/.])?\\d{4}`;
+const NUMERIC_DATE = "\\d{4}([-/.])\\d{1,2}\\1\\d{1,2}|\\d{1,2}([-/.])\\d{1,2}\\2\\d{4}|\\d{1,2}([-/])\\d{1,2}\\3\\d{2}";
+const LEADING_DATE = new RegExp(`^(?:on )?(?:${WEEKDAY},? )?(?:the )?(?:(?:${NUMERIC_DATE}|${MONTH_DAY})(?![\\d:])|${DAY_MONTH})`, "i");
 const LEADING_TIME = /^(?:at )?\d{1,2}(?::\d{2}|\s*[ap]m\b)/i;
 
 // Year, month and day as written in a date that Date.parse accepts, or
@@ -465,14 +470,15 @@ function splitScheduleCommand(args, nowValue = new Date()) {
 		}
 	}
 	if (bestMatch) {
+		const start = compactSpaces(bestMatch.payload);
 		const kind = type === "once" && parseWhen(bestMatch.schedule, nowValue).kind;
 		// "10:00 Dec 25 pay rent" would otherwise fire at the next 10:00.
-		const [date] = LEADING_DATE.exec(bestMatch.payload) ?? [];
+		const [date] = LEADING_DATE.exec(start) ?? [];
 		if (kind === "clock" && date) {
 			throw new Error(`The time "${bestMatch.schedule}" is followed by the date ${date}; put '::' before the payload, and use YYYY-MM-DD for a date`);
 		}
 		// "2027-12-25 at 10:00 pay rent" would otherwise fire at midnight.
-		const [time] = LEADING_TIME.exec(bestMatch.payload) ?? [];
+		const [time] = LEADING_TIME.exec(start) ?? [];
 		if (kind === "absolute" && time && !/:\d|\d\s*[ap]m\b/i.test(bestMatch.schedule)) {
 			throw new Error(`The date "${bestMatch.schedule}" is followed by the time ${time}; put '::' before the payload, and write the time as in YYYY-MM-DD HH:MM`);
 		}

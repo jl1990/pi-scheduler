@@ -145,7 +145,7 @@ Tasks live in `~/.pi/agent/state/scheduler/tasks.json` (or `PI_SCHEDULER_STATE_F
 
 A reported loss of the state lock fails the affected transaction instead of terminating Pi. Background storage failures are contained: failed claims retry after a successful refresh rather than immediately, and attempts unable to save completion or failure are recovered as interrupted once storage is available.
 
-Overdue one-shot and interval tasks run on restart, and within a few seconds after the computer wakes from sleep. At startup, and when an occurrence is missed while Pi runs, cron catches up the most recent missed occurrence per task, newest first, within the limits below. They may not apply to an occurrence that came due while the computer slept with Pi open: unless another task runs first, its timer runs it within about 30 seconds after waking. A cron task whose last occurrence was missed, and which is outside the limits of a Pi that starts, ends as `failed`.
+Overdue one-shot and interval tasks run on restart, and within a few seconds after the computer wakes from sleep. At startup, and when an occurrence is missed while Pi runs, cron catches up the most recent missed occurrence per task, newest first, within the limits below. They may not apply to an occurrence that came due while the computer slept with Pi open: unless another task runs first, its timer runs it within about 30 seconds after waking. A recurring task over the limit runs at its next occurrence. One with no occurrence left stays pending: a later session runs it within its own limits, or ends it as `failed` once it is outside the time window or catch-up is disabled.
 
 | Environment variable | Default |
 | --- | --- |

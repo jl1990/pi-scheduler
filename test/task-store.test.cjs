@@ -263,3 +263,23 @@ test("a state is identified by its contents, also at the same revision", async (
 	assert.equal(restored.revision, first.revision);
 	assert.notEqual(restored.identity, first.identity);
 });
+
+test("the store reports every state it sees, except a read that a commit of this process overtook", async (t) => {
+	const file = join(await mkdtemp(join(tmpdir(), "pi-scheduler-observe-")), "tasks.json");
+	t.after(() => rm(dirname(file), { recursive: true, force: true }));
+	const seen = [];
+	const store = createTaskStore({ stateFile: file, observe: ({ revision, tasks }) => seen.push([revision, tasks.length]) });
+	await store.transact((tasks) => { tasks.push({ id: "a" }); });
+	await store.read();
+	assert.deepEqual(seen.splice(0), [[0, 0], [1, 1], [1, 1]]);
+	await assert.rejects(store.transact(() => { throw new Error("refused"); }), /refused/);
+	assert.deepEqual(seen.splice(0), [[1, 1]]);
+	const overtaken = store.read();
+	const commits = globalThis[Symbol.for("pi-scheduler.commits")];
+	commits.count++;
+	assert.equal((await overtaken).revision, 1);
+	assert.deepEqual(seen, []);
+	const { count } = commits;
+	await store.transact(() => {});
+	assert.equal(commits.count, count + 1);
+});

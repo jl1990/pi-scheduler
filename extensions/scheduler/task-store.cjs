@@ -68,9 +68,15 @@ function identityOf(raw) {
 	return createHash("sha256").update(raw).digest("hex");
 }
 
+// The transactions this process committed. Pi evaluates this module again for
+// each scheduler instance, so the count is kept on the global object.
+const commits = globalThis[Symbol.for("pi-scheduler.commits")] ??= { count: 0 };
+
 function createTaskStore(options) {
 	const stateFile = options.stateFile;
 	const sanitize = options.sanitize ?? ((tasks) => tasks);
+	// Sees each state that is read, and the state before and after each transaction.
+	const observe = options.observe ?? (() => {});
 
 	async function readUnlocked() {
 		try {
@@ -113,18 +119,26 @@ function createTaskStore(options) {
 	}
 
 	async function read() {
-		return readUnlocked();
+		const before = commits.count;
+		const snapshot = await readUnlocked();
+		// It may be older than what a transaction reported in the meantime.
+		if (commits.count === before) observe(snapshot);
+		return snapshot;
 	}
 
 	function transact(mutator) {
 		return withFileLock(stateFile, async (assertLock) => {
 			const snapshot = await readUnlocked();
 			assertLock();
+			observe(snapshot);
 			const result = await mutator(snapshot.tasks, snapshot.pendingWakes);
 			assertLock();
 			const revision = snapshot.revision + 1;
 			const identity = await writeUnlocked(snapshot.tasks, snapshot.pendingWakes, revision, assertLock);
-			return { ...snapshot, revision, identity, previousIdentity: snapshot.identity, result };
+			const committed = { ...snapshot, revision, identity, previousIdentity: snapshot.identity, result };
+			commits.count++;
+			observe(committed);
+			return committed;
 		});
 	}
 
