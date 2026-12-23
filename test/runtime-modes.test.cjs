@@ -581,6 +581,30 @@ for (const waiting of [false, true]) test(`a busy cron command leaves its catch-
 	assert.deepEqual(ran, ["next"], "releasing the lock does not grant another slot");
 });
 
+for (const slots of [1, 2]) test(`a cron command that is no longer busy does not take the slot of a waiting prompt: ${slots} left`, async (t) => {
+	const busy = missed(30, overdueShell);
+	const shared = await sharedState(t, { tasks: [busy, missed(60, overduePrompt), missed(90, { ...overdueShell, command: "next" })] });
+	const release = await shared.store.tryLockCommand(busy.id);
+	const ran = [];
+	const h = await shared.open({
+		env: { PI_SCHEDULER_CATCHUP_MAX: String(slots) },
+		exec: async (_shell, args) => { ran.push(args.at(-1)); return { code: 0, stdout: "", stderr: "" }; },
+	});
+	await h.start("startup");
+	await h.settle();
+	const others = slots === 2 ? ["next"] : [];
+	assert.deepEqual(ran, others);
+	await release();
+	await h.refresh();
+	await h.settle();
+	await discover(h, "startup");
+	await h.events.agent_start({}, h.context);
+	await h.refresh();
+	await h.settle();
+	await until(() => h.turns().length === 1, "the prompt kept its slot");
+	assert.deepEqual(ran, others);
+});
+
 test("a slow cron command does not cost a waiting prompt its catch-up window", async (t) => {
 	let ahead = 0;
 	const shared = await sharedState(t, { tasks: [

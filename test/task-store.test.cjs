@@ -495,3 +495,44 @@ test("a read-only parent still protects a restored folder through the temporary 
 	await release();
 	await (await store.tryLockCommand("id"))();
 });
+
+test("both locks that a crash left behind are watched at the same time", async (t) => {
+	const { dir, store, time, lock } = await commandLock(t);
+	const release = await store.tryLockCommand("id");
+	const parent = dirname(dir);
+	const guard = join(parent, (await readdir(parent)).find((name) => name.endsWith(".lock")));
+	const own = await lock();
+	await release();
+	for (const path of [guard, own]) {
+		await mkdir(path);
+		await utimes(path, new Date(0), new Date(0));
+	}
+	assert.equal(await store.tryLockCommand("id"), undefined);
+	time.ahead += 4100;
+	await (await store.tryLockCommand("id"))();
+	assert.deepEqual(await readdir(parent), ["state"]);
+
+	// The inner lock is free here, and watching it must not keep it.
+	await mkdir(guard);
+	assert.equal(await store.tryLockCommand("id"), undefined);
+	assert.deepEqual(await readdir(dir), []);
+});
+
+test("a command still runs with the lock in its folder if no place outside can be written", async (t) => {
+	const { dir, stateFile, store, locked } = await commandLock(t);
+	const fs = createRequire(require.resolve("proper-lockfile"))("graceful-fs");
+	const mkdir = fs.mkdir;
+	let temporary = "EIO";
+	t.mock.method(fs, "mkdir", (file, callback) => {
+		if (dirname(file) === dir) return mkdir(file, callback);
+		const code = dirname(file) === dirname(dir) ? "EROFS" : temporary;
+		callback(Object.assign(new Error(code), { code }));
+	});
+	await assert.rejects(store.tryLockCommand("id"), { code: "EIO" }, "another error can hide a lock that is held");
+	assert.equal(await locked(), false);
+	temporary = "ENOENT";
+	const release = await store.tryLockCommand("id");
+	assert.equal(await createTaskStore({ stateFile }).tryLockCommand("id"), undefined);
+	await release();
+	assert.equal(await locked(), false);
+});

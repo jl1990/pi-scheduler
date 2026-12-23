@@ -288,7 +288,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	let deferredInterruptedWake = false;
 	let lastHeldWakeDispatchedAt: number | undefined;
 	// Limits for missed cron runs, and how many of them this session may still start.
-	let catchUp = { windowHours: 0, maxFire: 0, remaining: 0, running: false };
+	let catchUp = { windowHours: 0, maxFire: 0, remaining: 0, running: false, waiting: new Set<string>() };
 	// Runs from the user's input until its turn starts.
 	let promptHoldTimer: ReturnType<typeof setTimeout> | undefined;
 	const waitingTasks: (() => void)[] = [];
@@ -806,6 +806,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		// Select once against the original window and budget. A slow command
 		// can outlast the window while the prompt ahead of it waits for Pi.
 		const eligible = core.selectCatchUpCronTasks(candidates, now, { windowHours: limits.windowHours, maxFire: candidates.length });
+		// A prompt that already waits keeps its slot when a busy command is free again.
+		eligible.sort((a: any, b: any) => Number(limits.waiting.has(b.task.id)) - Number(limits.waiting.has(a.task.id)));
 		const selected = eligible.slice(0, limits.remaining);
 		let next = selected.length;
 		const waiting = [];
@@ -814,6 +816,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			if (entry.task.action !== "shell" && mustWait(entry.task, ctx)) waiting.push(entry);
 			else overdue.push(entry);
 		}
+		limits.waiting = new Set(waiting.map(({ task }: any) => task.id));
 		if (isHeldAfterRestore()) overdue.sort((a: any, b: any) => Number(a.task.action === "shell") - Number(b.task.action === "shell"));
 		if (overdue.length === 0 || !isSessionActive(ctx, generation)) return;
 
@@ -836,6 +839,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 					if (!isSessionActive(ctx, generation)) return;
 					const { task, missedAt } = entry;
 					if (task.action !== "shell" && mustWait(task, ctx)) {
+						limits.waiting.add(task.id);
 						if (batch === overdue) waiting.push(entry);
 						continue;
 					}
@@ -1699,7 +1703,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		deferredInterruptedWake = false;
 		lastHeldWakeDispatchedAt = undefined;
 		const catchUpOptions = core.parseCatchUpOptions(process.env);
-		catchUp = { ...catchUpOptions, remaining: catchUpOptions.maxFire, running: false };
+		catchUp = { ...catchUpOptions, remaining: catchUpOptions.maxFire, running: false, waiting: new Set() };
 		// Pi launch and /reload resolve the mode from the environment, then
 		// widget.json; a session switch in the same process keeps the live mode.
 		const switching = event?.reason === "new" || event?.reason === "resume" || event?.reason === "fork";

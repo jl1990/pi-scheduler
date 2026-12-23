@@ -13,6 +13,7 @@ const lockfileFs = createRequire(require.resolve("proper-lockfile"))("graceful-f
 const LOCK_UPDATE_MS = 2_000;
 const LOCK_STALE_MS = 10_000;
 const RETAKE_LOCK_MS = 1_000;
+const NOT_WRITABLE = ["EACCES", "EPERM", "EROFS"];
 
 // proper-lockfile caches its mtime precision on the fs object with a non-configurable
 // property. Hosts may hand modules out through a Proxy whose reads do not reflect that
@@ -201,13 +202,22 @@ function createTaskStore(options) {
 		try {
 			guard = await tryLock(id, join(dirname(folder), ".pi-scheduler-run-" + key));
 		} catch (error) {
-			if (!["EACCES", "EPERM", "EROFS"].includes(error.code)) throw error;
-			guard = await tryLock(id, join(tmpdir(), ".pi-scheduler-run-" + identityOf(JSON.stringify([path, id]))));
+			if (!NOT_WRITABLE.includes(error.code)) throw error;
+			guard = await tryLock(id, join(tmpdir(), ".pi-scheduler-run-" + identityOf(JSON.stringify([path, id])))).catch((reason) => {
+				// Without any place outside the folder, the lock inside it has to do.
+				if (NOT_WRITABLE.includes(reason.code) || reason.code === "ENOENT") return async () => {};
+				throw reason;
+			});
 		}
-		if (!guard) return undefined;
+		const inner = stateFile + ".run-" + identityOf(id);
+		if (!guard) {
+			// A crash leaves both locks. Watch them together, not one after the other.
+			await (await tryLock(id, inner))?.();
+			return undefined;
+		}
 		let release;
 		try {
-			release = await tryLock(id, stateFile + ".run-" + identityOf(id));
+			release = await tryLock(id, inner);
 		} finally {
 			if (!release) await guard();
 		}
@@ -239,13 +249,15 @@ function createTaskStore(options) {
 				setTimeout(() => { retaking = retake(fs); }, RETAKE_LOCK_MS).unref();
 			}
 		};
-		const last = contenders.get(id);
-		const fs = last?.file === file ? last.fs : createLockFs(lockfileFs);
+		const watched = contenders.get(id) ?? new Map();
+		contenders.set(id, watched);
+		const fs = watched.get(file) ?? createLockFs(lockfileFs);
+		watched.delete(file);
 		try {
 			release = await lock(fs);
 		} catch (error) {
 			if (error.code !== "ELOCKED") throw error;
-			contenders.set(id, { file, fs });
+			watched.set(file, fs);
 			return undefined;
 		}
 		return async () => {
