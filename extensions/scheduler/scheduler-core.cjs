@@ -23,6 +23,7 @@ function loadCroner() {
 const { Cron } = loadCroner();
 
 const VALID_ACTIONS = new Set(["notify", "prompt", "shell", "message"]);
+const PAYLOAD_FIELDS = { notify: "message", prompt: "prompt", shell: "command", message: "message" };
 const VALID_TYPES = new Set(["once", "interval", "cron"]);
 const VALID_STATUSES = new Set(["pending", "running", "fired", "cancelled", "failed", "expired"]);
 const VALID_LAST_STATUSES = new Set(["success", "error", "running"]);
@@ -38,6 +39,7 @@ const WEEK = 7 * DAY;
 const DEFAULT_CATCHUP_WINDOW_HOURS = 24;
 const DEFAULT_CATCHUP_MAX_FIRE = 5;
 const DEFAULT_HISTORY_LIMIT = 10;
+const MAX_TIMEOUT_MS = 2_147_483_647; // A longer Node timer fires at once.
 
 function normalizeRunHistory(value) {
 	if (!Array.isArray(value)) return undefined;
@@ -83,6 +85,11 @@ function asDate(value) {
 
 function compactSpaces(text) {
 	return String(text ?? "").trim().replace(/\s+/g, " ");
+}
+
+// Commands, prompts and messages: line breaks and spacing are part of them.
+function trimText(text) {
+	return String(text ?? "").trim();
 }
 
 // The duration pattern only captures units starting with these letters.
@@ -155,7 +162,11 @@ function parseClockExpression(text, now) {
 	let dayOffset;
 	let hadAt = false;
 
-	if (input === "tomorrow") return now.getTime() + DAY;
+	if (input === "tomorrow") {
+		const target = new Date(now.getTime());
+		target.setDate(target.getDate() + 1);
+		return target.getTime();
+	}
 	if (input === "today") return now.getTime();
 
 	if (input.startsWith("tomorrow ")) {
@@ -189,6 +200,51 @@ function localDateMs(year, month, day) {
 	return date.getTime();
 }
 
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const DATE_WORD = /^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|(?:mon|tues?|wed(?:nes|s)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?|am|pm|t|z|utc|gmt|[ecmp][sd]t)$/;
+
+// Year, month and day as written in a date that Date.parse accepts, or
+// undefined when the text is not only a date.
+function writtenDate(input) {
+	// Date.prototype.toString adds the name of the zone in parentheses.
+	const text = input.toLowerCase().replace(/(gmt[+-]\d{4}) \([^()]*\)$/, "$1");
+	const words = text.match(/[a-z]+/g) ?? [];
+	if (text.includes("(") || !words.every((word) => DATE_WORD.test(word))) return undefined;
+	// Blank zone offsets and times, so that only the numbers of the date are left.
+	const date = text
+		.replace(/(gmt|utc|[ecmp][sd]t|:\d{2}(?:\.\d+)?|[ap]m)\s*[+-]\d{1,2}:?(?:\d{2})?(?!\d)/g, "$1")
+		.replace(/\d{1,2}(?::\d{2})+(?:\.\d+)?|\d{1,2}\s*(?=[ap]m)/g, " ");
+	let written;
+	const month = MONTHS.findIndex((name) => words.some((word) => word.startsWith(name))) + 1;
+	if (month) {
+		const numbers = date.match(/\d+/g) ?? [];
+		written = [numbers.find((number) => number.length === 4) ?? numbers[1], month, numbers.find((number) => number.length < 3) ?? 1];
+	} else {
+		const yearFirst = /(?<!\d)(\d{4})([-/.]|,? )(\d{1,2})\2(\d{1,2})(?!\d)/.exec(date);
+		const yearLast = /(?<!\d)(\d{1,2})([-/.]|,? )(\d{1,2})\2(\d{4}|(?<=[-/.])\d{2})(?!\d)/.exec(date);
+		const yearMonth = /(?<!\d)(\d{4})-(\d{1,2})(?![-/.\d])/.exec(date);
+		if (yearFirst) written = [yearFirst[1], yearFirst[3], yearFirst[4]];
+		else if (yearLast) written = [yearLast[4], yearLast[1], yearLast[3]];
+		else if (yearMonth) written = [yearMonth[1], yearMonth[2], 1];
+		else return undefined;
+	}
+	const [year, ...rest] = written.map(Number);
+	return [year < 50 ? year + 2000 : year, ...rest];
+}
+
+function parseAbsoluteMs(text) {
+	const input = text.replace(/^(?:on|at) (?!\d{4}$)/i, "");
+	// Date.parse reads bare ISO dates (YYYY, YYYY-MM, YYYY-MM-DD) as UTC
+	// midnight; users mean their local midnight.
+	const dateOnly = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/.exec(input);
+	if (dateOnly) return localDateMs(Number(dateOnly[1]), Number(dateOnly[2] ?? 1), Number(dateOnly[3] ?? 1));
+	// Outside ISO dates, Date.parse skips words it does not know and turns
+	// February 30 into March 2, so "issue 4521" would be the year 4521.
+	const date = writtenDate(input);
+	if (!date || Number.isNaN(localDateMs(...date))) return Number.NaN;
+	return Date.parse(input);
+}
+
 function parseWhen(text, nowValue = new Date()) {
 	const now = asDate(nowValue);
 	const input = compactSpaces(text);
@@ -205,12 +261,7 @@ function parseWhen(text, nowValue = new Date()) {
 		return { dueAtMs: clockMs, kind: "clock", normalized: input };
 	}
 
-	// Date.parse reads bare ISO dates (YYYY, YYYY-MM, YYYY-MM-DD) as UTC
-	// midnight; users mean their local midnight.
-	const dateOnly = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/.exec(input);
-	const absoluteMs = dateOnly
-		? localDateMs(Number(dateOnly[1]), Number(dateOnly[2] ?? 1), Number(dateOnly[3] ?? 1))
-		: Date.parse(input);
+	const absoluteMs = parseAbsoluteMs(input);
 	if (!Number.isNaN(absoluteMs)) {
 		if (absoluteMs <= now.getTime()) throw new Error(`Scheduled time is in the past: ${input}`);
 		return { dueAtMs: absoluteMs, kind: "absolute", normalized: input };
@@ -260,6 +311,7 @@ function validateTimeoutMs(value) {
 	if (value === undefined || value === null) return undefined;
 	const n = Number(value);
 	if (!Number.isFinite(n) || n <= 0) throw new Error("timeoutMs must be a positive number");
+	if (n > MAX_TIMEOUT_MS) throw new Error(`timeoutMs must be at most ${MAX_TIMEOUT_MS} (about 24 days)`);
 	return Math.round(n);
 }
 
@@ -284,6 +336,23 @@ function expiryAtFromInput(value, nowValue = new Date()) {
 		throw new Error("expiresIn must be a positive duration within the supported date range");
 	}
 	return new Date(deadline).toISOString();
+}
+
+// Null when the expression has no occurrence after now.
+function nextCronRun(schedule, now) {
+	const cron = new Cron(schedule, { paused: true });
+	const next = cron.nextRun(now);
+	cron.stop();
+	return next;
+}
+
+function hasValidCron(schedule, now) {
+	try {
+		nextCronRun(schedule, now);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 function validateTaskSchedule(typeValue, scheduleValue, nowValue = new Date()) {
@@ -312,9 +381,7 @@ function validateTaskSchedule(typeValue, scheduleValue, nowValue = new Date()) {
 	}
 
 	try {
-		const cron = new Cron(schedule, { paused: true });
-		const next = cron.nextRun(now);
-		cron.stop();
+		const next = nextCronRun(schedule, now);
 		if (!next) throw new Error("No next run could be computed");
 		return { type, schedule, nextRun: next.toISOString(), dueAt: next.toISOString() };
 	} catch (error) {
@@ -327,7 +394,7 @@ function getScheduleInput(input) {
 }
 
 function splitScheduleCommand(args, nowValue = new Date()) {
-	const text = compactSpaces(args);
+	const text = trimText(args);
 	if (!text) throw new Error("Usage: /schedule [notify|prompt|shell|message] <when> <payload>");
 
 	const parseLeft = (leftText) => {
@@ -350,21 +417,26 @@ function splitScheduleCommand(args, nowValue = new Date()) {
 
 	const separatorIndex = text.indexOf("::");
 	if (separatorIndex >= 0) {
-		const left = compactSpaces(text.slice(0, separatorIndex));
-		const payload = compactSpaces(text.slice(separatorIndex + 2));
+		const left = trimText(text.slice(0, separatorIndex));
+		const payload = trimText(text.slice(separatorIndex + 2));
 		if (!left || !payload) throw new Error("Usage with separator: /schedule [action] <when> :: <payload>");
-		return { ...parseLeft(left), payload };
+		try {
+			return { ...parseLeft(left), payload };
+		} catch (error) {
+			// "cargo test foo::bar" is payload, not a separator.
+			if (!/\S::\S/.test(text.slice(separatorIndex - 1, separatorIndex + 3))) throw error;
+		}
 	}
 
-	const tokens = text.split(" ");
+	const tokens = [...text.matchAll(/\S+/g)];
 	let action = "notify";
 	let restTokens = tokens;
-	if (VALID_ACTIONS.has(tokens[0].toLowerCase())) {
-		action = tokens[0].toLowerCase();
+	if (VALID_ACTIONS.has(tokens[0][0].toLowerCase())) {
+		action = tokens[0][0].toLowerCase();
 		restTokens = tokens.slice(1);
 	}
 	let type = "once";
-	const typeToken = restTokens[0]?.toLowerCase();
+	const typeToken = restTokens[0]?.[0].toLowerCase();
 	if (typeToken === "every") type = "interval";
 	else if (VALID_TYPES.has(typeToken)) type = typeToken;
 	if (type !== "once" || typeToken === "once") restTokens = restTokens.slice(1);
@@ -374,8 +446,8 @@ function splitScheduleCommand(args, nowValue = new Date()) {
 	const maxPrefix = Math.min(restTokens.length - 1, 10);
 	let bestMatch = null;
 	for (let i = 1; i <= maxPrefix; i++) {
-		const schedule = restTokens.slice(0, i).join(" ");
-		const payload = restTokens.slice(i).join(" ").trim();
+		const schedule = restTokens.slice(0, i).map(([token]) => token).join(" ");
+		const payload = text.slice(restTokens[i].index);
 		// i stops one token short of the end, so the payload is never empty.
 		try {
 			validateTaskSchedule(type, schedule, nowValue);
@@ -384,7 +456,14 @@ function splitScheduleCommand(args, nowValue = new Date()) {
 			// Try a longer prefix.
 		}
 	}
-	if (bestMatch) return bestMatch;
+	if (bestMatch) {
+		// "10:00 25/12/2027 pay rent" would otherwise fire at the next 10:00.
+		const [date] = /^(?:\d{4}([-/.])\d{1,2}\1\d{1,2}|\d{1,2}([-/.])\d{1,2}\2\d{4})(?!\d)/.exec(bestMatch.payload) ?? [];
+		if (date && type === "once" && parseWhen(bestMatch.schedule, nowValue).kind === "clock") {
+			throw new Error(`The time "${bestMatch.schedule}" is followed by the date ${date}; put '::' before the payload, and use YYYY-MM-DD for a date`);
+		}
+		return bestMatch;
+	}
 
 	throw new Error("Could not split scheduled task. Try: /schedule prompt 5m summarize progress");
 }
@@ -428,13 +507,14 @@ function createScheduledTask(input, nowValue = new Date(), idFn = generateId) {
 	if (input.name !== undefined) task.name = compactSpaces(input.name);
 	if (input.description !== undefined) task.description = compactSpaces(input.description);
 	if (input.cwd) task.cwd = String(input.cwd);
+	setScopeCwd(task, input.scopeCwd);
 	if (input.sessionFile) task.sessionFile = String(input.sessionFile);
 	if (input.maxRuns !== undefined) task.maxRuns = normalizeMaxRuns(input.maxRuns);
 	if (input.expiresIn !== undefined) task.expiresAt = expiryAtFromInput(input.expiresIn, now);
 
-	const message = compactSpaces(input.message ?? input.payload ?? "");
-	const prompt = compactSpaces(input.prompt ?? input.payload ?? input.message ?? "");
-	const command = compactSpaces(input.command ?? input.payload ?? "");
+	const message = trimText(input.message ?? input.payload ?? "");
+	const prompt = trimText(input.prompt ?? input.payload ?? input.message ?? "");
+	const command = trimText(input.command ?? input.payload ?? "");
 
 	if (action === "notify") {
 		if (!message) throw new Error("message is required for notify scheduled tasks");
@@ -447,9 +527,9 @@ function createScheduledTask(input, nowValue = new Date(), idFn = generateId) {
 		task.command = command;
 		const timeoutMs = validateTimeoutMs(input.timeoutMs);
 		if (timeoutMs !== undefined) task.timeoutMs = timeoutMs;
-		const followUpPrompt = compactSpaces(input.followUpPrompt ?? "");
-		const successPrompt = compactSpaces(input.successPrompt ?? "");
-		const failurePrompt = compactSpaces(input.failurePrompt ?? "");
+		const followUpPrompt = trimText(input.followUpPrompt ?? "");
+		const successPrompt = trimText(input.successPrompt ?? "");
+		const failurePrompt = trimText(input.failurePrompt ?? "");
 		if (followUpPrompt) task.followUpPrompt = followUpPrompt;
 		if (successPrompt) task.successPrompt = successPrompt;
 		if (failurePrompt) task.failurePrompt = failurePrompt;
@@ -466,7 +546,7 @@ function createScheduledTask(input, nowValue = new Date(), idFn = generateId) {
 }
 
 function taskSummary(task) {
-	const raw = task.command ?? task.prompt ?? task.message ?? "";
+	const raw = compactSpaces(task.command ?? task.prompt ?? task.message);
 	return raw.length > 100 ? `${raw.slice(0, 97)}...` : raw;
 }
 
@@ -527,6 +607,8 @@ function normalizeTask(task, nowValue = new Date()) {
 			delete migrated.nextRun;
 		}
 	}
+	if (typeof task.scopeCwd !== "string") delete migrated.scopeCwd;
+	if (task.timeoutMs > MAX_TIMEOUT_MS) migrated.timeoutMs = MAX_TIMEOUT_MS;
 	if (task.lastStatus !== undefined && !VALID_LAST_STATUSES.has(task.lastStatus)) delete migrated.lastStatus;
 
 	try {
@@ -549,9 +631,10 @@ function normalizeTask(task, nowValue = new Date()) {
 			migrated.dueAt = validated.dueAt;
 		}
 	} catch {
-		// Legacy one-shot absolute dueAt values may be in the past. Keep them for
+		// Legacy one-shot absolute dueAt values may be in the past, and a cron
+		// expression may have no occurrence after its last one. Keep them for
 		// display/missed-run handling instead of dropping the task.
-		if (type !== "once" || Number.isNaN(Date.parse(task.dueAt ?? task.nextRun))) return undefined;
+		if (type === "interval" || (type === "cron" && !hasValidCron(schedule, asDate(nowValue))) || Number.isNaN(Date.parse(task.dueAt ?? task.nextRun))) return undefined;
 	}
 
 	const preservedNext = task.nextRun ?? task.dueAt;
@@ -606,10 +689,17 @@ function sortByNextRun(a, b) {
 	return nextRunTime(a) - nextRunTime(b);
 }
 
+// The project a cwd-scoped task belongs to, saved only when its command runs in
+// another directory.
+function setScopeCwd(task, scopeCwd) {
+	if (task.scope === "cwd" && scopeCwd && scopeCwd !== task.cwd) task.scopeCwd = String(scopeCwd);
+	else delete task.scopeCwd;
+}
+
 function taskMatchesScope(task, context = {}) {
 	const scope = task.scope ?? "session";
 	if (scope === "global") return true;
-	if (scope === "cwd") return Boolean(task.cwd && context.cwd && task.cwd === context.cwd);
+	if (scope === "cwd") return Boolean(context.cwd && (task.scopeCwd ?? task.cwd) === context.cwd);
 	return Boolean(task.sessionFile && context.sessionFile && task.sessionFile === context.sessionFile);
 }
 
@@ -640,6 +730,23 @@ function expireOverdueTasks(tasks, nowValue = new Date()) {
 		}
 	}
 	return expired;
+}
+
+// A cron that missed its last occurrence waits for nothing once catch-up will
+// not run it. For a minute, its own timer may still fire.
+function failMissedLastCrons(tasks, nowValue, { windowHours, maxFire }) {
+	const now = asDate(nowValue);
+	const keptMs = Math.max(MINUTE, maxFire > 0 ? windowHours * HOUR : 0);
+	for (const task of tasks) {
+		if (task.type !== "cron" || task.enabled === false || task.status !== "pending" || nextCronRun(task.schedule, now)) continue;
+		const missedAt = latestMissedCronRun(task, now);
+		if (!missedAt || now.getTime() - missedAt.getTime() <= keptMs) continue;
+		task.enabled = false;
+		task.status = "failed";
+		task.lastStatus = "error";
+		task.lastError = `Missed its last occurrence (${missedAt.toISOString()})`;
+		task.nextRun = undefined;
+	}
 }
 
 function dueTasks(tasks, nowValue = new Date()) {
@@ -746,11 +853,20 @@ function disableScheduledTask(tasks, idOrPrefix, nowValue = new Date()) {
 	return task;
 }
 
+function refuseSpentMaxRuns(task, maxRuns) {
+	if (maxRuns !== undefined && task.runCount >= maxRuns) {
+		throw new Error(`Scheduled task ${task.id} already ran ${task.runCount} of ${maxRuns} times; raise maxRuns to run it again`);
+	}
+}
+
 function enableScheduledTask(tasks, idOrPrefix, nowValue = new Date()) {
 	const task = findTask(tasks, idOrPrefix);
 	if (!task) throw new Error(`Scheduled task not found: ${idOrPrefix}`);
 	if (task.status === "expired") throw new Error(`Scheduled task ${task.id} is expired; renew expiresIn before enabling`);
 	if (!canClaimTask(task, nowValue)) throw new Error(`Scheduled task ${task.id} is expired; renew expiresIn before enabling`);
+	refuseSpentMaxRuns(task, task.maxRuns);
+	// Already on. A new time would be read as a reschedule, and run it twice.
+	if (task.type === "once" && task.status === "running" && task.enabled !== false) return task;
 	if (task.status === "cancelled" || task.status === "failed" || task.status === "fired") task.status = "pending";
 	delete task.stopReason;
 	task.enabled = true;
@@ -793,15 +909,29 @@ function updateScheduledTask(tasks, idOrPrefix, updates = {}, nowValue = new Dat
 		throw new Error(`Scheduled task ${task.id} is expired; renew expiresIn before enabling`);
 	}
 
+	const willRun = updates.enabled ?? ((renewed && task.status === "expired") || (task.enabled !== false && !isTerminal(task)));
+	if (willRun && (updates.maxRuns !== undefined || updates.enabled === true || renewed)) {
+		refuseSpentMaxRuns(task, updates.maxRuns !== undefined ? normalizeMaxRuns(updates.maxRuns) : task.maxRuns);
+	}
+
 	const nextAction = updates.action !== undefined ? normalizeAction(updates.action) : task.action;
 	if (updates.stopOn !== undefined && nextAction !== "shell") throw new Error("stopOn is only supported for shell scheduled tasks");
 	validateQuiet(updates.quiet);
 	if (updates.quiet != null && nextAction !== "shell") throw new Error("quiet is only supported for shell scheduled tasks");
+	const payloadField = PAYLOAD_FIELDS[nextAction];
+	const payload = updates[payloadField] !== undefined ? updates[payloadField] : task[payloadField];
+	if ((updates.action !== undefined || updates[payloadField] !== undefined) && !trimText(payload)) {
+		throw new Error(`${payloadField} is required for ${nextAction} scheduled tasks`);
+	}
 	if (nextAction !== task.action) task.executionRevision = randomUUID();
 	if (updates.action !== undefined) task.action = nextAction;
 	if (updates.type !== undefined) task.type = normalizeType(updates.type);
 	if (updates.scope !== undefined) task.scope = normalizeScope(updates.scope);
-	if (updates.enabled === false) requestShellStop(task);
+	if (updates.enabled === false) {
+		requestShellStop(task);
+		// The time of the run in progress is past: enabling it again needs a new one.
+		if (task.type === "once" && task.status === "running") task.nextRun = undefined;
+	}
 	if (updates.enabled !== undefined) task.enabled = Boolean(updates.enabled);
 	if (updates.enabled === true && (task.status === "cancelled" || task.status === "failed" || task.status === "fired")) {
 		task.status = "pending";
@@ -820,6 +950,7 @@ function updateScheduledTask(tasks, idOrPrefix, updates = {}, nowValue = new Dat
 	if (updates.title !== undefined) task.title = compactSpaces(updates.title);
 	if (updates.description !== undefined) task.description = compactSpaces(updates.description);
 	if (updates.maxRuns !== undefined) task.maxRuns = normalizeMaxRuns(updates.maxRuns);
+	const scopeCwd = updates.scopeCwd ?? task.scopeCwd ?? task.cwd;
 	if (updates.cwd !== undefined) {
 		const cwd = String(updates.cwd);
 		if (cwd !== task.cwd) {
@@ -830,6 +961,7 @@ function updateScheduledTask(tasks, idOrPrefix, updates = {}, nowValue = new Dat
 		}
 		task.cwd = cwd;
 	}
+	setScopeCwd(task, scopeCwd);
 	if (updates.sessionFile === null) delete task.sessionFile;
 	else if (updates.sessionFile !== undefined) task.sessionFile = String(updates.sessionFile);
 	if (updates.timeoutMs !== undefined) task.timeoutMs = validateTimeoutMs(updates.timeoutMs);
@@ -837,9 +969,9 @@ function updateScheduledTask(tasks, idOrPrefix, updates = {}, nowValue = new Dat
 		if (nextBackoff === undefined) delete task.backoff;
 		else task.backoff = nextBackoff;
 	}
-	if (updates.followUpPrompt !== undefined) task.followUpPrompt = compactSpaces(updates.followUpPrompt) || undefined;
-	if (updates.successPrompt !== undefined) task.successPrompt = compactSpaces(updates.successPrompt) || undefined;
-	if (updates.failurePrompt !== undefined) task.failurePrompt = compactSpaces(updates.failurePrompt) || undefined;
+	if (updates.followUpPrompt !== undefined) task.followUpPrompt = trimText(updates.followUpPrompt) || undefined;
+	if (updates.successPrompt !== undefined) task.successPrompt = trimText(updates.successPrompt) || undefined;
+	if (updates.failurePrompt !== undefined) task.failurePrompt = trimText(updates.failurePrompt) || undefined;
 	if (updates.wakeOn !== undefined) {
 		const wakeOn = normalizeWakeOn(updates.wakeOn, true);
 		if (wakeOn === "change" && task.wakeOn !== "change") {
@@ -859,10 +991,10 @@ function updateScheduledTask(tasks, idOrPrefix, updates = {}, nowValue = new Dat
 		delete task.stopOn;
 		delete task.quiet;
 	}
-	if (updates.prompt !== undefined) task.prompt = compactSpaces(updates.prompt);
-	if (updates.message !== undefined) task.message = compactSpaces(updates.message);
+	if (updates.prompt !== undefined) task.prompt = trimText(updates.prompt);
+	if (updates.message !== undefined) task.message = trimText(updates.message);
 	if (updates.command !== undefined) {
-		const command = compactSpaces(updates.command);
+		const command = trimText(updates.command);
 		if (command !== task.command) {
 			task.executionRevision = randomUUID();
 			delete task.lastResultFingerprint;
@@ -873,7 +1005,7 @@ function updateScheduledTask(tasks, idOrPrefix, updates = {}, nowValue = new Dat
 	}
 	if (updates.triggerTurn !== undefined) task.triggerTurn = Boolean(updates.triggerTurn);
 
-	if (scheduleChanged || updates.backoff !== undefined) {
+	if (scheduleChanged || (task.type === "interval" && updates.backoff !== undefined) || (updates.enabled === true && task.backoff)) {
 		const schedule = compactSpaces(updates.schedule ?? updates.whenText ?? updates.when ?? task.schedule ?? task.whenText ?? "");
 		const validated = validateTaskSchedule(task.type ?? "once", schedule, nowValue);
 		task.type = validated.type;
@@ -901,6 +1033,8 @@ function markScheduledTaskRunning(tasks, idOrPrefix, nowValue = new Date(), opti
 	task.status = "running";
 	task.lastStatus = "running";
 	task.startedAt = now.toISOString();
+	// finishTaskAfterRun reads a later time as a reschedule made during the run.
+	if (task.type === "once" && Date.parse(task.nextRun) > now.getTime()) task.nextRun = task.startedAt;
 	if (options.runOwner) task.runOwner = { ...options.runOwner, startedAt: now.toISOString(), executionRevision: task.executionRevision ?? null };
 	task.runAttemptId = options.runOwner?.attemptId ?? randomUUID();
 	return task;
@@ -908,6 +1042,8 @@ function markScheduledTaskRunning(tasks, idOrPrefix, nowValue = new Date(), opti
 
 function finishTaskAfterRun(task, now, ok, result) {
 	const remainDisabled = task.enabled === false;
+	// A one-shot starts when it is due, so a later time was set while it ran.
+	const rescheduled = task.type === "once" && !remainDisabled && Date.parse(task.nextRun) > Date.parse(task.startedAt);
 	appendRunHistory(task, now, result, result?.interrupted ? "interrupted" : (ok ? "success" : "error"));
 	delete task.interruptedRun;
 	delete task.startedAt;
@@ -918,18 +1054,19 @@ function finishTaskAfterRun(task, now, ok, result) {
 	task.lastStatus = ok ? "success" : "error";
 	if (ok) delete task.lastError;
 	if (result !== undefined) task.result = result;
-	if (task.expiresAt && Date.parse(task.expiresAt) <= now.getTime()) {
+	const reachedMaxRuns = task.maxRuns !== undefined && task.runCount >= task.maxRuns;
+	const stopOn = task.action === "shell" ? normalizeStopOn(task.stopOn) : "never";
+	// An interruption says nothing about the command's result.
+	const stoppedOnResult = result?.superseded !== true && result?.interrupted !== true && stopOn !== "never" && ((stopOn === "success" && ok) || (stopOn === "failure" && !ok));
+	const finished = (task.type === "once" && !rescheduled) || reachedMaxRuns || (!remainDisabled && stoppedOnResult);
+	if ((!finished || result?.interrupted) && task.expiresAt && Date.parse(task.expiresAt) <= now.getTime()) {
 		task.enabled = false;
 		task.status = "expired";
 		task.expiredAt = now.toISOString();
 		task.nextRun = undefined;
 		return task;
 	}
-
-	const reachedMaxRuns = task.maxRuns !== undefined && task.runCount >= task.maxRuns;
-	const stopOn = task.action === "shell" ? normalizeStopOn(task.stopOn) : "never";
-	const stoppedOnResult = result?.superseded !== true && stopOn !== "never" && ((stopOn === "success" && ok) || (stopOn === "failure" && !ok));
-	if (task.type === "once" || reachedMaxRuns || (!remainDisabled && stoppedOnResult)) {
+	if (finished) {
 		task.enabled = false;
 		task.status = ok ? "fired" : "failed";
 		if (stoppedOnResult) task.stopReason = `Stopped because stopOn=${stopOn} matched the ${ok ? "successful" : "failed"} shell result`;
@@ -948,6 +1085,7 @@ function finishTaskAfterRun(task, now, ok, result) {
 
 	task.enabled = true;
 	task.status = "pending";
+	if (rescheduled) return task;
 	try {
 		const validated = validateTaskSchedule(task.type, task.schedule, now);
 		task.nextRun = validated.nextRun;
@@ -1107,12 +1245,12 @@ function quietShellOutcomeNotice(task, result) {
 	const previousFailed = previous ? previous.outcome.status === "error" : false;
 	if (failed === previousFailed) return undefined;
 	const label = task.name || task.title || task.id;
-	if (!failed) return { level: "info", message: `Scheduled command ${label} is passing again: ${task.command}` };
+	if (!failed) return { level: "info", message: `Scheduled command ${label} is passing again: ${compactSpaces(task.command)}` };
 	const how = result.killed === true ? "timed out/killed"
 		: Number.isSafeInteger(result.code) ? `exit code ${result.code}` : "no exit code";
 	return {
 		level: task.wakeOn === "success" ? "info" : "warning",
-		message: `Scheduled command ${label} started failing (${how}): ${task.command}`,
+		message: `Scheduled command ${label} started failing (${how}): ${compactSpaces(task.command)}`,
 	};
 }
 
@@ -1192,9 +1330,22 @@ function formatSchedule(task) {
 	return task.schedule ?? task.whenText ?? task.dueAt;
 }
 
+// Cron occurrences outside the catch-up limits are skipped without a write, so
+// the saved time can be one that will never run.
+function displayedNextRun(task, nowValue) {
+	const now = asDate(nowValue);
+	if (task.type !== "cron" || task.status !== "pending" || !(Date.parse(task.nextRun) <= now.getTime())) return task.nextRun;
+	return nextCronRun(task.schedule, now)?.toISOString() ?? task.nextRun;
+}
+
+function withDisplayedNextRun(tasks, nowValue = new Date()) {
+	return tasks.map((task) => ({ ...task, nextRun: displayedNextRun(task, nowValue) })).sort(sortByNextRun);
+}
+
 function formatTaskLine(task, nowValue = new Date()) {
 	const label = task.name || task.title || task.id;
-	const next = task.nextRun ? `${formatRelativeTime(task.nextRun, nowValue)} (${new Date(task.nextRun).toLocaleString()})` : "no next run";
+	const nextRun = displayedNextRun(task, nowValue);
+	const next = nextRun ? `${formatRelativeTime(nextRun, nowValue)} (${new Date(nextRun).toLocaleString()})` : "no next run";
 	const enabled = task.enabled === false ? "disabled" : "enabled";
 	const last = task.lastStatus ? ` last=${task.lastStatus}` : "";
 	const expiry = task.expiresAt ? ` expiresAt=${task.expiresAt}` : "";
@@ -1202,7 +1353,7 @@ function formatTaskLine(task, nowValue = new Date()) {
 }
 
 function formatTaskList(tasks, nowValue = new Date(), options = {}) {
-	const list = options.includeAll ? tasks.slice().sort(sortByNextRun) : pendingTasks(tasks);
+	const list = withDisplayedNextRun(options.includeAll ? tasks : pendingTasks(tasks), nowValue);
 	if (list.length === 0) return options.includeAll ? "No scheduled tasks." : "No active scheduled tasks.";
 	const title = options.includeAll ? "Scheduled tasks:" : "Active scheduled tasks:";
 	const lines = [title];
@@ -1249,6 +1400,7 @@ module.exports = {
 	pendingTasks,
 	canClaimTask,
 	expireOverdueTasks,
+	failMissedLastCrons,
 	dueTasks,
 	parseCatchUpOptions,
 	parseWidgetPreference,
@@ -1275,4 +1427,5 @@ module.exports = {
 	formatTaskLine,
 	formatTaskList,
 	taskSummary,
+	withDisplayedNextRun,
 };

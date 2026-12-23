@@ -10,6 +10,7 @@ const { writeFileSync } = require("node:fs");
 const path = require("node:path");
 const { createRequire } = require("node:module");
 const core = require("../extensions/scheduler/scheduler-core.cjs");
+const { liveAttempts } = require("../extensions/scheduler/scheduler-coordination.cjs");
 const { harness, until } = require("./helpers/runtime-harness.cjs");
 
 const ROOT = path.resolve(__dirname, "..");
@@ -169,11 +170,13 @@ test("a one-shot due far in the future is armed at the maximum delay and re-arme
 	} finally { await x.h.close(); }
 });
 
-test("tasks that cannot run in this session are never armed", async () => {
+test("tasks that cannot run in this session are never armed", async (t) => {
 	const eligible = makeTask({ due: 3_600_000, message: "eligible" });
 	const disabled = makeTask({ due: 3_600_000, enabled: false });
 	const stopping = makeTask({ due: 3_600_000 });
 	stopping.runOwner = { pid: process.pid, attemptId: "stopping", stopRequested: true };
+	liveAttempts.set("stopping", { revision: Infinity });
+	t.after(() => liveAttempts.delete("stopping"));
 	const foreign = makeTask({ due: 3_600_000, scope: "session", sessionFile: "/elsewhere.jsonl" });
 	const garbage = makeTask({ due: 3_600_000 });
 	garbage.nextRun = garbage.dueAt = "not-a-date";

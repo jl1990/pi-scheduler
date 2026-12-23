@@ -1,0 +1,182 @@
+"use strict";
+
+// Payload text must reach the command or the agent as written, and a time the
+// scheduler cannot read must be refused instead of read as another date.
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const core = require("../extensions/scheduler/scheduler-core.cjs");
+
+const { DAY, MINUTE } = core;
+const NOW = new Date(2026, 6, 5, 12, 0, 0);
+const at = (ms) => new Date(NOW.getTime() + ms);
+const make = (input) => core.createScheduledTask({ schedule: "5m", ...input }, NOW, () => "task_a");
+const local = (...parts) => new Date(...parts).getTime();
+
+const SCRIPT = "# check the build\nif true; then\n  echo 'a  b'\nfi";
+
+test("commands, prompts and messages keep their line breaks and spacing", () => {
+	const shell = make({ action: "shell", command: `\n${SCRIPT}\n`, followUpPrompt: "- one\n- two", successPrompt: "ok\n  fine", failurePrompt: "a\n\nb" });
+	assert.equal(shell.command, SCRIPT);
+	assert.deepEqual([shell.followUpPrompt, shell.successPrompt, shell.failurePrompt], ["- one\n- two", "ok\n  fine", "a\n\nb"]);
+	assert.equal(make({ action: "prompt", prompt: "Do:\n- one" }).prompt, "Do:\n- one");
+	assert.equal(make({ action: "notify", message: "one\ntwo" }).message, "one\ntwo");
+	assert.equal(make({ action: "message", message: "one\ntwo" }).message, "one\ntwo");
+});
+
+test("updates keep line breaks and spacing too", () => {
+	const tasks = [make({ action: "shell", command: "x" })];
+	core.updateScheduledTask(tasks, "task_a", { command: ` ${SCRIPT} `, followUpPrompt: "a\nb", successPrompt: "c\nd", failurePrompt: "e\nf" }, NOW);
+	assert.equal(tasks[0].command, SCRIPT);
+	assert.deepEqual([tasks[0].followUpPrompt, tasks[0].successPrompt, tasks[0].failurePrompt], ["a\nb", "c\nd", "e\nf"]);
+	core.updateScheduledTask(tasks, "task_a", { action: "prompt", prompt: "g\nh" }, NOW);
+	assert.equal(tasks[0].prompt, "g\nh");
+	core.updateScheduledTask(tasks, "task_a", { action: "message", message: "i\nj" }, NOW);
+	assert.equal(tasks[0].message, "i\nj");
+});
+
+test("one-line displays collapse a multi-line payload", () => {
+	const task = make({ action: "shell", command: "echo a\n\n  echo b" });
+	assert.equal(core.taskSummary(task), "echo a echo b");
+	assert.equal(core.formatTaskLine(task, NOW).split("\n").length, 1);
+	assert.equal(core.quietShellOutcomeNotice(task, { ok: false, code: 1 }).message.split("\n").length, 1);
+	assert.equal(core.quietShellOutcomeNotice({ ...task, history: [{ outcome: { status: "error" } }] }, { ok: true }).message.split("\n").length, 1);
+});
+
+test("/schedule keeps the payload as typed, with and without '::'", () => {
+	assert.equal(core.splitScheduleCommand(`shell  5m :: ${SCRIPT}`, NOW).payload, SCRIPT);
+	assert.equal(core.splitScheduleCommand(`shell every  5m\n${SCRIPT}`, NOW).payload, SCRIPT);
+	assert.equal(core.splitScheduleCommand("tomorrow  at 9am  buy  milk", NOW).payload, "buy  milk");
+});
+
+test("'::' inside the payload does not break the form without a separator", () => {
+	const parsed = core.splitScheduleCommand("shell 5m cargo test foo::bar", NOW);
+	assert.deepEqual([parsed.schedule, parsed.payload], ["5m", "cargo test foo::bar"]);
+	assert.equal(core.splitScheduleCommand("5m::ping a::b", NOW).payload, "ping a::b");
+	// A free-standing '::' is a separator, so a bad schedule before it is still an error.
+	assert.throws(() => core.splitScheduleCommand("5m check :: this", NOW), /Could not parse scheduled time: 5m check/);
+	assert.throws(() => core.splitScheduleCommand("cron 0 9 * * 1 cargo test foo::bar", NOW), /Cron schedules need a separator/);
+});
+
+test("payload words and numbers are not read as part of the date", () => {
+	const cases = [
+		["10:00 4521 is the ticket", "10:00", "4521 is the ticket"],
+		["tomorrow 4521 is the ticket", "tomorrow", "4521 is the ticket"],
+		["10:00 2027-12-25 pay rent", "10:00 2027-12-25", "pay rent"],
+		["10:00 AM 2027/12/25 pay rent", "10:00 AM 2027/12/25", "pay rent"],
+		["at 10:00 2027-12-25 pay rent", "at 10:00 2027-12-25", "pay rent"],
+		["10:00 12 25 2027 pay rent", "10:00 12 25 2027", "pay rent"],
+		["2027 12 25 pay rent", "2027 12 25", "pay rent"],
+		["2027-12 10:00 pay rent", "2027-12 10:00", "pay rent"],
+		["Dec 25 2027 (party) buy food", "Dec 25 2027", "(party) buy food"],
+		["5m review PR 4521 now", "5m", "review PR 4521 now"],
+	];
+	for (const [input, schedule, payload] of cases) {
+		const parsed = core.splitScheduleCommand(input, NOW);
+		assert.deepEqual([parsed.schedule, parsed.payload], [schedule, payload], input);
+	}
+	assert.throws(() => core.splitScheduleCommand("review PR 4521 now", NOW), /Could not split/);
+});
+
+test("words that are not part of a date are refused instead of ignored", () => {
+	for (const text of ["issue 4521", "end of march 2027", "last friday of march 2027", "tomorrow 4521", "at 9:00 2027", "10:00 2027", "mayhem 5 2027", "Dec 25 2027 (party)", "march", "at 4521", "on friday", "2027-12/25"]) {
+		assert.throws(() => core.parseWhen(text, NOW), /Could not parse scheduled time/, text);
+	}
+});
+
+test("a day that the month does not have is refused in every date format", () => {
+	for (const text of ["2027-02-30T09:00", "2027-02-30T09:00:00Z", "2027-04-31 10:00", "2027/02/30", "2027-2-30", "2/30/2027", "4-31-2027 10:00", "Feb 30 2027", "29 February 2027 10:00", "Apr 31, 2027 23:30 GMT", "10:00 2027-02-30", "10:00 UTC+1 Feb 30 2027", "10:00 +0100 Feb 30 2027", "10:00 AM -5 Feb 30 2027", "10:00 EST-5 Feb 30 2027", "10 am Feb 30 2027", "2027 2 30", "2 30 2027", "2027-13 10:00"]) {
+		assert.throws(() => core.parseWhen(text, NOW), /Could not parse scheduled time/, text);
+	}
+});
+
+test("real dates keep working in the formats accepted before", () => {
+	const cases = {
+		"2027-12-25T10:00": local(2027, 11, 25, 10),
+		"2027-12-25 10:00": local(2027, 11, 25, 10),
+		"2027-12-25T10:00:00.500": local(2027, 11, 25, 10, 0, 0, 500),
+		"2027-12-31T23:30:00Z": Date.UTC(2027, 11, 31, 23, 30),
+		"2027-12-31T23:30:00-05:00": Date.UTC(2028, 0, 1, 4, 30),
+		"2027-1-5": local(2027, 0, 5),
+		"2027/02/28": local(2027, 1, 28),
+		"12/25/2027 9:00 PM": local(2027, 11, 25, 21),
+		"Dec 25, 2027 10:00": local(2027, 11, 25, 10),
+		"25 december 2027": local(2027, 11, 25),
+		"10:00 Dec 25 2027": local(2027, 11, 25, 10),
+		"12/25/27": local(2027, 11, 25),
+		"Dec 25 27": local(2027, 11, 25),
+		"25-Dec-2027": local(2027, 11, 25),
+		"2027-12-25 10:00 GMT-5": Date.UTC(2027, 11, 25, 15),
+		"Feb 29 2028": local(2028, 1, 29),
+		"Sept 3 2027": local(2027, 8, 3),
+		"March 2027": local(2027, 2, 1),
+		"Sat, 25 Dec 2027 10:00:00 GMT": Date.UTC(2027, 11, 25, 10),
+		"Dec 25 2027 10:00 GMT+0200": Date.UTC(2027, 11, 25, 8),
+		"Dec 25 2027 10:00 EST": Date.UTC(2027, 11, 25, 15),
+		"10:00 2027-12-25": local(2027, 11, 25, 10),
+		"Sat 2027-12-25 10:00": local(2027, 11, 25, 10),
+		"9:30 AM 2027/12/25": local(2027, 11, 25, 9, 30),
+		"at 10:00 2027-12-25": local(2027, 11, 25, 10),
+		"on Dec 25 2027": local(2027, 11, 25),
+		"on 2027-12-25": local(2027, 11, 25),
+		"at 2027-12-25T10:00:00Z": Date.UTC(2027, 11, 25, 10),
+		"2027 12 25 10:00": local(2027, 11, 25, 10),
+		"12 25 2027": local(2027, 11, 25),
+		"2027-12 10:00": local(2027, 11, 1, 10),
+		"Wed, 22 Dec 2027": local(2027, 11, 22),
+		"Weds Dec 22 2027": local(2027, 11, 22),
+		"Tue Feb 29 10:00:00 +0100 2028": Date.UTC(2028, 1, 29, 9),
+		"10:00 GMT+0200 Feb 29 2028": Date.UTC(2028, 1, 29, 8),
+		"10:00 +0100 Feb 29 28": Date.UTC(2028, 1, 29, 9),
+		"Sat Dec 25 2027 10:00:00 GMT+0100 (Central European Standard Time)": Date.UTC(2027, 11, 25, 9),
+		"12/25/49": local(2049, 11, 25),
+	};
+	for (const [text, expected] of Object.entries(cases)) assert.equal(core.parseWhen(text, NOW).dueAtMs, expected, text);
+});
+
+test("tomorrow is the same clock time on the next day, also when the clocks change", (t) => {
+	const zone = process.env.TZ;
+	t.after(() => { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; });
+	process.env.TZ = "Europe/Madrid";
+	const before = new Date(2027, 2, 27, 12, 0);
+	assert.equal(core.parseWhen("tomorrow", before).dueAtMs, local(2027, 2, 28, 12));
+	assert.notEqual(core.parseWhen("tomorrow", before).dueAtMs, before.getTime() + DAY);
+});
+
+test("an update that would leave the task without its payload is refused and changes nothing", () => {
+	for (const [action, field] of [["shell", "command"], ["prompt", "prompt"], ["notify", "message"], ["message", "message"]]) {
+		const tasks = [make({ action, [field]: "x" })];
+		const before = structuredClone(tasks);
+		for (const blank of [" \n ", null]) {
+			assert.throws(() => core.updateScheduledTask(tasks, "task_a", { [field]: blank }, NOW), new RegExp(`${field} is required for ${action} scheduled tasks`));
+		}
+		assert.deepEqual(tasks, before);
+	}
+	const tasks = [make({ action: "notify", message: "x" })];
+	assert.throws(() => core.updateScheduledTask(tasks, "task_a", { action: "shell" }, NOW), /command is required for shell scheduled tasks/);
+	assert.equal(core.updateScheduledTask(tasks, "task_a", { action: "message" }, NOW).action, "message");
+	const legacy = [{ ...make({ action: "notify", message: "x" }), message: "" }];
+	assert.equal(core.updateScheduledTask(legacy, "task_a", { name: "renamed" }, NOW).name, "renamed", "other updates still work");
+});
+
+test("a timeout longer than a timer can hold is refused, and shortened in saved state", () => {
+	const max = 2_147_483_647;
+	assert.equal(make({ action: "shell", command: "x", timeoutMs: max }).timeoutMs, max);
+	assert.throws(() => make({ action: "shell", command: "x", timeoutMs: max + 1 }), /timeoutMs must be at most 2147483647/);
+	const tasks = [make({ action: "shell", command: "x" })];
+	assert.throws(() => core.updateScheduledTask(tasks, "task_a", { timeoutMs: max + 1 }, NOW), /timeoutMs must be at most 2147483647/);
+	assert.equal(core.normalizeTask({ ...tasks[0], timeoutMs: 30 * DAY }, NOW).timeoutMs, max);
+	assert.equal(core.normalizeTask({ ...tasks[0], timeoutMs: MINUTE }, NOW).timeoutMs, MINUTE);
+	assert.equal("timeoutMs" in core.normalizeTask(tasks[0], NOW), false);
+});
+
+test("a time followed by a date it does not include needs a separator", () => {
+	for (const text of ["tomorrow 2027-12-25 pay rent", "tomorrow 10:00 2027/12/25 pay rent", "10:00 2027-02-30 pay rent", "10:00 25/12/2027 pay rent", "prompt at 9am 25.12.2027 pay rent"]) {
+		assert.throws(() => core.splitScheduleCommand(text, NOW), /is followed by the date .*; put '::' before the payload/, text);
+	}
+	assert.equal(core.splitScheduleCommand("tomorrow :: 2027-12-25 is the deadline", NOW).payload, "2027-12-25 is the deadline");
+	assert.equal(core.splitScheduleCommand("5m 2027-12-25 report", NOW).payload, "2027-12-25 report");
+	assert.equal(core.splitScheduleCommand("2027-12-25 2028-01-01 is the deadline", NOW).payload, "2028-01-01 is the deadline");
+	assert.equal(core.splitScheduleCommand("tomorrow 10.0.0.1 ping", NOW).payload, "10.0.0.1 ping");
+	assert.equal(core.splitScheduleCommand("every 5m 2027-12-25 report", NOW).payload, "2027-12-25 report");
+});

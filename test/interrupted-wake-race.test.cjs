@@ -25,9 +25,8 @@ function interruptedTask() {
 	return task;
 }
 
-// The claim is the first transaction that starts from an interrupted notice still pending.
-const isClaim = (current) => current.some((task) => task.history?.some((entry) =>
-	entry.outcome?.status === "interrupted" && entry.wakeDisposition === "pending"));
+const hasNotice = (current, disposition) => current.some((task) => task.history?.some((entry) =>
+	entry.outcome?.status === "interrupted" && entry.wakeDisposition === disposition));
 
 async function raceRuntime({ insideClaim, afterClaim }) {
 	let armed = true;
@@ -42,17 +41,21 @@ async function raceRuntime({ insideClaim, afterClaim }) {
 					return {
 						...store,
 						transact: async (mutator) => {
-							let claim = false;
-							const result = await store.transact((current, wakes) => {
-								claim = armed && isClaim(current);
-								if (claim) {
+							let claimed = false;
+							const transaction = await store.transact(async (current, wakes) => {
+								if (armed && insideClaim && hasNotice(current, "pending")) {
 									armed = false;
-									insideClaim?.();
+									insideClaim();
 								}
-								return mutator(current, wakes);
+								const result = await mutator(current, wakes);
+								claimed = armed && hasNotice(current, "dispatching");
+								return result;
 							});
-							if (claim) afterClaim?.();
-							return result;
+							if (claimed) {
+								armed = false;
+								afterClaim?.();
+							}
+							return transaction;
 						},
 					};
 				},
@@ -72,6 +75,8 @@ test("a session that turns busy right after claiming an interrupted wake keeps i
 	h.context.isIdle = () => idle;
 	try {
 		await h.start();
+		await until(() => !idle, "claimed once the session has started");
+		await h.settle();
 		assert.equal(h.wakes.length, 0, "nothing is sent while the user's turn is running");
 		assert.equal(await disposition(h), "pending", "the claim is released, not left dispatching");
 

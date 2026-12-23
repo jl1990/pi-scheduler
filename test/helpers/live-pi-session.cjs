@@ -23,8 +23,9 @@ function installedPiPackage() {
 }
 
 // agentDir reuses another live session's state (the caller cleans it up);
-// sessionStartEvent and uiContext reproduce Pi's session switches and a UI.
-async function startLivePi({ beforeBind, persistent = false, extraExtensions = [], agentDir: sharedAgentDir, sessionStartEvent, uiContext } = {}) {
+// sessionStartEvent and uiContext reproduce Pi's session switches and a UI. Pi
+// reports mode "print" to extensions when its host names none, so name one.
+async function startLivePi({ beforeBind, persistent = false, extraExtensions = [], agentDir: sharedAgentDir, sessionStartEvent, uiContext, mode = "tui" } = {}) {
 	const codingAgent = process.env.PI_SCHEDULER_PI_PACKAGE || installedPiPackage();
 	const sdk = await import(pathToFileURL(path.join(codingAgent, "dist/index.js")));
 	const requireFromPi = createRequire(path.join(codingAgent, "package.json"));
@@ -76,7 +77,7 @@ async function startLivePi({ beforeBind, persistent = false, extraExtensions = [
 		throw new Error("Live tests must not contact a model provider");
 	};
 	await beforeBind?.({ session, stateFile, cwd });
-	await session.bindExtensions(uiContext ? { uiContext } : {});
+	await session.bindExtensions(uiContext ? { mode, uiContext } : { mode });
 	const runner = session.extensionRunner;
 	const tools = sdk.wrapRegisteredTools(runner.getAllRegisteredTools(), runner);
 	return {

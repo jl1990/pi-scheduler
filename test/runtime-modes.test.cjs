@@ -1,0 +1,240 @@
+"use strict";
+
+// When the scheduler may start a turn, and which tasks it may run: Pi's print
+// and JSON modes, the start of a session, and a prompt Pi is still preparing.
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { until } = require("./helpers/runtime-harness.cjs");
+const { DEAD_PID, SESSION, makeTask, makeRunning, sharedState } = require("./helpers/shared-state.cjs");
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const disposition = (task) => task.history?.at(-1)?.wakeDisposition;
+const interrupted = () => makeRunning({ action: "shell", command: "deploy", wakeOn: "always", followUpPrompt: "Check the deploy." });
+const cron = (input) => makeTask({ type: "cron", schedule: "*/5 * * * *", due: -12 * 60_000, ...input });
+
+function savedWake(task) {
+	const at = new Date().toISOString();
+	task.history = [{ attemptId: "saved", startedAt: at, completedAt: at, durationMs: 0, outcome: { status: "success" }, wakeDisposition: "pending" }];
+	return { taskId: task.id, attemptId: "saved", pid: DEAD_PID, sessionFile: SESSION, action: "prompt", content: "saved wake", createdAt: at };
+}
+
+test("the follow-up of an interrupted command is not sent while Pi is still starting the session", async (t) => {
+	const shared = await sharedState(t, { tasks: [interrupted()] });
+	const h = await shared.open();
+	await h.start();
+	assert.deepEqual(h.turns(), [], "Pi may still have the user's first prompt to send");
+	assert.equal(disposition((await shared.read()).tasks[0]), "pending");
+	await until(async () => disposition((await shared.read()).tasks[0]) === "delivered", "sent once Pi is done");
+	assert.equal(h.turns().length, 1);
+	assert.match(h.turns()[0], /interrupted[\s\S]*Check the deploy\./);
+});
+
+for (const mode of ["print", "json"]) {
+	test(`${mode} mode leaves follow-ups for the next session`, async (t) => {
+		const saved = makeTask({ action: "prompt", prompt: "saved wake", type: "interval" });
+		const own = makeTask({ action: "shell", command: "check", wakeOn: "always", followUpPrompt: "Look.", due: -1000 });
+		const shared = await sharedState(t, { tasks: [interrupted(), saved, own], pendingWakes: [savedWake(saved)] });
+		const h = await shared.open({ mode });
+		await h.start();
+		await until(async () => (await shared.read()).tasks[2].history?.length === 1, "the session's own task still runs");
+		await h.settle();
+		for (const event of ["agent_end", "agent_settled"]) await h.events[event]({}, h.context);
+		await h.refresh();
+		await sleep(20);
+		await h.stop();
+		assert.deepEqual(h.turns(), []);
+		assert.deepEqual((await shared.read()).tasks.map(disposition), ["pending", "pending", "pending"]);
+
+		const next = await shared.open();
+		await next.start();
+		await until(async () => {
+			// One wake per idle session, so let each turn settle.
+			await next.events.agent_settled({}, next.context);
+			return (await shared.read()).tasks.every((task) => disposition(task) === "delivered");
+		}, "delivered by the next session");
+		assert.equal(next.turns().length, 3);
+	});
+
+	test(`${mode} mode does not run or move shared tasks`, async (t) => {
+		const tasks = ["cwd", "global"].flatMap((scope) => [
+			makeTask({ scope, message: `${scope} once`, due: -1000 }),
+			makeTask({ scope, message: `${scope} interval`, type: "interval", schedule: "1s", due: -1000 }),
+			cron({ scope, message: `${scope} cron` }),
+		]);
+		const shared = await sharedState(t, { tasks: [...tasks, makeTask({ message: "own once", due: -1000 }), cron({ message: "own cron" })] });
+		const env = { PI_SCHEDULER_CATCHUP_MAX: "1" };
+		const h = await shared.open({ mode, env });
+		await h.start();
+		await until(() => h.shown().length === 2, "the session's own tasks run");
+		await h.refresh();
+		await h.settle();
+		const after = (await shared.read()).tasks;
+		for (const [index, task] of tasks.entries()) {
+			assert.equal(after[index].nextRun, task.nextRun);
+			assert.equal(after[index].status, "pending");
+			assert.equal(after[index].runCount, 0);
+		}
+		assert.deepEqual([...h.shown()].sort(), ["🔔 own cron", "🔔 own once"], "shared tasks do not use up the catch-up limit");
+		assert.equal((await h.call("list_scheduled_tasks", {})).details.tasks.length, 8, "they are still listed");
+	});
+}
+
+test("rpc mode runs shared tasks and delivers wakes", async (t) => {
+	const shared = await sharedState(t, { tasks: [makeTask({ action: "prompt", prompt: "go", scope: "global", due: -1000 })] });
+	const h = await shared.open({ mode: "rpc" });
+	await h.start();
+	await until(() => h.turns().length === 1, "wake sent");
+});
+
+// Timers run in real time, except the limits of a hold, which the test fires itself.
+function limitTimer() {
+	const armed = [];
+	return {
+		armed,
+		expire: () => armed.pop().callback(),
+		sandbox: {
+			setTimeout(callback, delay) {
+				if (delay !== 30_000 && delay !== 3_000) return setTimeout(callback, delay);
+				const handle = { callback, delay };
+				armed.push(handle);
+				return handle;
+			},
+			clearTimeout(handle) {
+				if (armed.includes(handle)) armed.splice(armed.indexOf(handle), 1);
+				else clearTimeout(handle);
+			},
+		},
+	};
+}
+
+async function promptTask(t) {
+	const shared = await sharedState(t);
+	const limit = limitTimer();
+	const h = await shared.open({ sandbox: limit.sandbox });
+	await h.start();
+	return {
+		h, limit, shared,
+		fire: async () => {
+			await h.call("schedule_task", { action: "prompt", prompt: "wake", schedule: "0.01s" });
+			await until(async () => (await shared.read()).tasks.at(-1).history?.length === 1, "prompt task ran");
+			await h.settle();
+		},
+	};
+}
+
+test("a wake waits while Pi prepares the user's prompt, and is sent when that turn settles", async (t) => {
+	const { h, fire, shared } = await promptTask(t);
+	await h.events.input({ type: "input", text: "hello", source: "interactive" }, h.context);
+	await fire();
+	await h.events.agent_settled({}, h.context);
+	await sleep(20);
+	await h.refresh();
+	assert.deepEqual(h.turns(), [], "starting a turn now makes Pi reject the user's text");
+	assert.equal(disposition((await shared.read()).tasks[0]), "pending");
+	await h.events.agent_start({}, h.context);
+	await h.events.agent_settled({}, h.context);
+	await until(() => h.turns().length === 1, "sent after the user's turn");
+});
+
+test("an interrupted command's follow-up also waits while Pi prepares the user's prompt", async (t) => {
+	const shared = await sharedState(t, { tasks: [interrupted()] });
+	const h = await shared.open();
+	await h.start();
+	await h.events.input({ type: "input", text: "hello", source: "interactive" }, h.context);
+	await sleep(20);
+	await h.refresh();
+	assert.deepEqual(h.turns(), []);
+	assert.equal(disposition((await shared.read()).tasks[0]), "pending");
+	await h.events.agent_start({}, h.context);
+	await h.events.agent_settled({}, h.context);
+	await until(() => h.turns().length === 1, "sent after the user's turn");
+});
+
+test("input that never starts a turn holds wakes only for a limited time", async (t) => {
+	const { h, limit, fire } = await promptTask(t);
+	await h.events.input({ type: "input", text: "handled elsewhere", source: "interactive" }, h.context);
+	await fire();
+	await h.refresh();
+	await sleep(20);
+	assert.deepEqual(h.turns(), []);
+	limit.expire();
+	await until(() => h.turns().length === 1, "sent after the limit");
+});
+
+test("input that Pi queues into a running turn does not hold wakes after it settles", async (t) => {
+	const { h, fire } = await promptTask(t);
+	h.context.isIdle = () => false;
+	await h.events.input({ type: "input", text: "steer", source: "interactive", streamingBehavior: "steer" }, h.context);
+	h.context.isIdle = () => true;
+	await fire();
+	await until(() => h.turns().length === 1, "wake sent");
+});
+
+test("a new session does not inherit the previous one's prompt hold", async (t) => {
+	const { h, fire } = await promptTask(t);
+	await h.events.input({ type: "input", text: "hello", source: "interactive" }, h.context);
+	await h.stop("new");
+	await h.start("new");
+	await fire();
+	await until(() => h.turns().length === 1, "wake sent");
+});
+
+test("only the last input's limit counts", async (t) => {
+	const { h, limit } = await promptTask(t);
+	for (let n = 0; n < 2; n++) await h.events.input({ type: "input", text: "hello", source: "interactive" }, h.context);
+	assert.equal(limit.armed.length, 1, "an earlier limit would end the hold early");
+	await h.events.agent_start({}, h.context);
+	assert.equal(limit.armed.length, 0);
+});
+
+// Pi sends the prompt of its command line some time after session_start.
+async function launched(t) {
+	const saved = makeTask({ action: "prompt", prompt: "saved wake", type: "interval" });
+	const overdue = makeTask({ action: "prompt", prompt: "overdue", due: -1000 });
+	const shared = await sharedState(t, { tasks: [interrupted(), saved, overdue], pendingWakes: [savedWake(saved)] });
+	const limit = limitTimer();
+	const h = await shared.open({ sandbox: limit.sandbox });
+	await h.start("startup");
+	await until(async () => (await shared.read()).tasks[2].history?.length === 1, "overdue prompt ran");
+	await h.refresh();
+	await sleep(20);
+	assert.deepEqual(h.turns(), [], "a turn now makes Pi reject the user's first prompt");
+	return { h, limit };
+}
+
+test("wakes pending at launch wait for the prompt of Pi's command line", async (t) => {
+	const { h } = await launched(t);
+	await h.events.input({ type: "input", text: "question", source: "interactive" }, h.context);
+	await h.events.agent_start({}, h.context);
+	await h.events.agent_settled({}, h.context);
+	await until(() => h.turns().length === 1, "sent after the user's turn");
+});
+
+test("wakes pending at launch are sent after a short time when there is no prompt", async (t) => {
+	const { h, limit } = await launched(t);
+	const delays = () => limit.armed.map(({ delay }) => delay);
+	assert.deepEqual(delays(), [30_000], "other extensions may still be starting");
+	// Pi emits this once every extension has started.
+	const ready = () => h.events.resources_discover({ type: "resources_discover", cwd: h.context.cwd, reason: "startup" }, h.context);
+	await ready();
+	assert.deepEqual(delays(), [3000]);
+	limit.expire();
+	await until(() => h.turns().length === 1, "sent after the limit");
+	await ready();
+	assert.deepEqual(delays(), [], "only once");
+});
+
+test("the end of the launch does not shorten the hold of a prompt, and holds nothing without a launch", async (t) => {
+	const { h, limit } = await launched(t);
+	const delays = () => limit.armed.map(({ delay }) => delay);
+	const ready = (reason) => h.events.resources_discover({ type: "resources_discover", cwd: h.context.cwd, reason }, h.context);
+	await h.events.input({ type: "input", text: "question", source: "interactive" }, h.context);
+	await ready("startup");
+	assert.deepEqual(delays(), [30_000]);
+	await h.events.agent_start({}, h.context);
+	await h.stop("reload");
+	await h.start("reload");
+	await ready("reload");
+	assert.deepEqual(delays(), []);
+});

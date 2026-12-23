@@ -377,3 +377,21 @@ test("commands report non-Error failures by stringifying the thrown value at err
 		assert.equal((await runtime.tasks()).length, 1);
 	} finally { await runtime.close(); }
 });
+
+test("adding a prompt to a task that never wakes says so in the reply", async () => {
+	const runtime = await harness(ROOT, async () => assert.fail("must not run"));
+	try {
+		await runtime.start();
+		const { details } = await runtime.call("schedule_task", { action: "shell", schedule: "1h", command: "check" });
+		const update = async (updates) => (await runtime.call("manage_scheduled_task", { action: "update", id: details.task.id, ...updates })).content[0].text;
+		for (const field of ["followUpPrompt", "successPrompt", "failurePrompt"]) {
+			assert.match(await update({ [field]: "Look at it" }), /wakeOn is never, so this prompt will not wake the agent; set wakeOn too\.$/);
+		}
+		assert.equal((await runtime.tasks())[0].wakeOn, "never", "the policy is not changed for the user");
+		assert.doesNotMatch(await update({ schedule: "2h" }), /wakeOn/);
+		assert.doesNotMatch(await update({ failurePrompt: "" }), /wakeOn/);
+		assert.doesNotMatch(await update({ failurePrompt: "Look at it", wakeOn: "failure" }), /wakeOn/);
+	} finally {
+		await runtime.close();
+	}
+});

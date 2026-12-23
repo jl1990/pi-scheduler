@@ -2,8 +2,15 @@
 
 const { hasUnfinishedAttempt } = require("./scheduler-core.cjs");
 
-function reconcileSnapshot(snapshot, currentRevision, install, reconcile) {
-	if (snapshot.revision <= currentRevision) return false;
+// Revisions only grow, so a read that started after a revision was installed and
+// returns an older one means that tasks.json was deleted or restored. That is the
+// state now, unless something else was installed while the read was under way.
+function wasReplaced(readRevision, revisionBeforeRead, currentRevision) {
+	return readRevision < revisionBeforeRead && currentRevision === revisionBeforeRead;
+}
+
+function reconcileSnapshot(snapshot, currentRevision, install, reconcile, replaced = false) {
+	if (snapshot.revision <= currentRevision && !replaced) return false;
 	install(snapshot.tasks, snapshot.revision);
 	reconcile();
 	return true;
@@ -14,14 +21,17 @@ function needsInterruptedRunRecovery(tasks, isOwnerActive) {
 }
 
 async function refreshSchedulerState(options) {
+	const revisionBeforeRead = options.currentRevision();
 	let snapshot = await options.store.read();
+	const readRevision = snapshot.revision;
 	if (needsInterruptedRunRecovery(snapshot.tasks, options.isOwnerActive)) {
 		const transaction = await options.store.transact((tasks) =>
 			options.recoverInterrupted(tasks, options.now(), { isOwnerActive: options.isOwnerActive }),
 		);
 		snapshot = transaction;
 	}
-	const changed = reconcileSnapshot(snapshot, options.currentRevision(), options.install, options.reconcile);
+	const replaced = wasReplaced(readRevision, revisionBeforeRead, options.currentRevision());
+	const changed = reconcileSnapshot(snapshot, options.currentRevision(), options.install, options.reconcile, replaced);
 	// A process may have exited without changing the state revision.
 	await options.recoverWakes?.(snapshot.pendingWakes);
 	return changed;
@@ -73,4 +83,25 @@ function createRefreshLoop(options) {
 // this module again for each of them. Keep their live IDs on the global object.
 const liveWakeOwners = globalThis[Symbol.for("pi-scheduler.liveWakeOwners")] ??= new Set();
 
-module.exports = { liveWakeOwners, createRefreshLoop, reconcileSnapshot, refreshSchedulerState, runInBackground };
+// Every attempt this process is executing, by attempt ID. An attempt outlives
+// the instance that started it when Pi replaces that instance on /reload or a
+// session switch, so the next one must still see it, and be able to stop it.
+// An attempt with this process's PID that is not listed here is dead: its owner
+// had the same PID before a restart, or could not save how the attempt ended.
+const liveAttempts = globalThis[Symbol.for("pi-scheduler.liveAttempts")] ??= new Map();
+
+// What became of the wakes sent to Pi, by state file, until it is saved there.
+// Kept here so that after /reload the next instance does not send them again.
+//   unsavedWakes: sent before their run was saved, and whether their turn started.
+//   startedWakes: saved, but not that their turn started.
+//   unsavedOutcomes: the file still lists them as pending.
+const sentWakesByFile = globalThis[Symbol.for("pi-scheduler.sentWakes")] ??= new Map();
+
+function sentWakes(stateFile) {
+	if (!sentWakesByFile.has(stateFile)) {
+		sentWakesByFile.set(stateFile, { unsavedWakes: new Map(), startedWakes: new Set(), unsavedOutcomes: new Map() });
+	}
+	return sentWakesByFile.get(stateFile);
+}
+
+module.exports = { liveAttempts, liveWakeOwners, sentWakes, createRefreshLoop, reconcileSnapshot, refreshSchedulerState, runInBackground, wasReplaced };
