@@ -26,6 +26,7 @@ const MAX_TIMER_DELAY_MS = 2_147_483_647; // setTimeout's practical max (~24.8 d
 const STATE_REFRESH_INTERVAL_MS = 5_000;
 // The widget shows second-level countdowns, so re-render it as time passes.
 const WIDGET_TICK_INTERVAL_MS = 1_000;
+const SHUTDOWN_SAVE_TIMEOUT_MS = 1_000;
 const DEFAULT_SHELL_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_STORED_OUTPUT_CHARS = 12_000;
 const MAX_PROMPT_OUTPUT_CHARS = 18_000;
@@ -241,7 +242,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	const unsavedWakes = new Map<string, boolean>();
 	// Saved wakes whose turn started, until the state file says so too.
 	const startedWakes = new Set<string>();
-	let startedWakesSave: Promise<unknown> = Promise.resolve();
+	let startedWakesSave: Promise<void> | undefined;
+	let startedWakesFailureShown = false;
 	let wakeDrainTimer: ReturnType<typeof setTimeout> | undefined;
 	let drainingHeldWakes = false;
 	let drainRequestedWhileDraining = false;
@@ -507,7 +509,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			reconcile: () => rescheduleAll(generation),
 		});
 		await deliverInterruptedNotices(ctx, generation);
-		await saveStartedWakes(ctx);
+		void saveStartedWakes(ctx);
 		if ((heldWakes.length > 0 || deferredInterruptedWake) && isSessionActive(ctx, generation) && ctx.isIdle()
 			&& (lastHeldWakeDispatchedAt === undefined || Date.now() - lastHeldWakeDispatchedAt >= STATE_REFRESH_INTERVAL_MS)) {
 			lastHeldWakeDispatchedAt = undefined;
@@ -621,24 +623,44 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	}
 
 	// A start that cannot be saved stays in startedWakes, and the refresh loop
-	// and shutdown try again. As with interrupted notices, leave snapshot
-	// reconciliation to refreshFromStore.
-	function saveStartedWakes(ctx: ExtensionContext): Promise<unknown> {
-		const previous = startedWakesSave;
-		startedWakesSave = runInBackground(async () => {
-			await previous;
-			if (startedWakes.size === 0) return;
-			const attemptIds = [...startedWakes];
-			await store.transact((current: ScheduledTask[]) => {
-				for (const task of current) {
-					for (const run of [task.result, ...(task.history ?? [])]) {
-						if (attemptIds.includes(run?.attemptId) && run.wakeDisposition === "dispatching") run.wakeDisposition = "delivered";
-					}
+	// and shutdown try again. Callers share one attempt, because each can wait
+	// for the store lock until it gives up. As with interrupted notices, leave
+	// snapshot reconciliation to refreshFromStore.
+	function saveStartedWakes(ctx: ExtensionContext): Promise<void> {
+		if (startedWakes.size === 0) return Promise.resolve();
+		startedWakesSave ??= runInBackground(async () => {
+			try {
+				while (startedWakes.size > 0) {
+					const attemptIds = [...startedWakes];
+					await store.transact((current: ScheduledTask[]) => {
+						for (const task of current) {
+							for (const run of [task.result, ...(task.history ?? [])]) {
+								if (attemptIds.includes(run?.attemptId) && run.wakeDisposition === "dispatching") run.wakeDisposition = "delivered";
+							}
+						}
+					});
+					for (const attemptId of attemptIds) startedWakes.delete(attemptId);
 				}
-			});
-			for (const attemptId of attemptIds) startedWakes.delete(attemptId);
+				startedWakesFailureShown = false;
+			} catch (error) {
+				if (startedWakesFailureShown) return;
+				startedWakesFailureShown = true;
+				throw error;
+			} finally {
+				startedWakesSave = undefined;
+			}
 		}, ctx, sessionGeneration, "Failed to record scheduled wake delivery");
 		return startedWakesSave;
+	}
+
+	// Pi waits for shutdown handlers, so a locked store must not hold up quitting.
+	async function saveStartedWakesBeforeShutdown(ctx: ExtensionContext): Promise<void> {
+		let deadline: ReturnType<typeof setTimeout> | undefined;
+		await Promise.race([
+			saveStartedWakes(ctx),
+			new Promise((resolve) => { deadline = setTimeout(resolve, SHUTDOWN_SAVE_TIMEOUT_MS); }),
+		]);
+		clearTimeout(deadline);
 	}
 
 	function canDeliverWakeNow(ctx: ExtensionContext, duringDrain = false): boolean {
@@ -872,22 +894,34 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				return { id: task.id, attemptId, disposition: "failed", error: String(error?.message ?? error).slice(0, 1000) };
 			}
 		});
-		await store.transact((current: ScheduledTask[]) => {
+		const started: string[] = [];
+		const saved = store.transact((current: ScheduledTask[]) => {
 			for (const { id, attemptId, disposition, error } of outcomes) {
 				const task = current.find((candidate) => candidate.id === id);
 				const entry = task?.history?.find((run: any) => run.attemptId === attemptId);
 				// Only reachable if another process finished this notice while we were sending.
 				/* node:coverage ignore next */
 				if (entry?.wakeDisposition !== "dispatching") continue;
-				const saved = disposition === "dispatching" ? takeSentWakeDisposition(attemptId) : disposition;
-				entry.wakeDisposition = saved;
+				const outcome = disposition === "dispatching" ? takeSentWakeDisposition(attemptId) : disposition;
+				if (outcome === "delivered") started.push(attemptId);
+				entry.wakeDisposition = outcome;
 				if (error) entry.wakeError = error;
 				if (task?.result?.attemptId === attemptId) {
-					task.result.wakeDisposition = saved;
+					task.result.wakeDisposition = outcome;
 					if (error) task.result.wakeError = error;
 				}
 			}
 		});
+		try {
+			await saved;
+		} catch (error) {
+			// The claim already saved these as dispatching, so their start can be
+			// confirmed without this transaction.
+			for (const { attemptId } of outcomes) {
+				if (started.includes(attemptId) || takeSentWakeDisposition(attemptId) === "delivered") startedWakes.add(attemptId);
+			}
+			throw error;
+		}
 	}
 
 	async function executeTask(
@@ -1223,11 +1257,10 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			return renderShellWakeMessage(message, options, theme);
 		}
 		let text = `${theme.fg("accent", theme.bold("scheduled"))} ${message.content}`;
-		// The attempt ID only links the message to its run.
-		const { attemptId: _attemptId, ...details } = (message.details ?? {}) as Record<string, any>;
-		if (options.expanded && Object.keys(details).length > 0) {
-			text += `\n${theme.fg("dim", JSON.stringify(details, null, 2))}`;
-		}
+		// These only link the message to its run.
+		const details = JSON.stringify(message.details ?? {}, (key, value) =>
+			["attemptId", "runAttemptId", "runOwner"].includes(key) ? undefined : value, 2);
+		if (options.expanded && details !== "{}") text += `\n${theme.fg("dim", details)}`;
 		return new Text(text, 0, 0);
 	});
 
@@ -1319,7 +1352,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				console.error(`Failed to mark held scheduled wakes suppressed on shutdown: ${error?.message ?? String(error)}`);
 			}
 		}
-		await saveStartedWakes(ctx);
+		await saveStartedWakesBeforeShutdown(ctx);
 		// Last, so the teardown above stays synchronous: a reload starts a new
 		// store with its own queue, and it must read the last click.
 		await widgetStore.flush();

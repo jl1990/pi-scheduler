@@ -7,6 +7,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const { createRequire } = require("node:module");
 const core = require("../extensions/scheduler/scheduler-core.cjs");
 const { harness, until, controlledTimers } = require("./helpers/runtime-harness.cjs");
 
@@ -199,6 +200,7 @@ test("an expanded wake does not show its attempt ID", async () => {
 		assert.equal(prompt.text, `scheduled ${prompt.message.content}`);
 		const message = render("Look at CI");
 		assert.deepEqual(Object.keys(JSON.parse(message.text.slice(message.text.indexOf("\n")))), ["task"]);
+		assert.ok(!message.text.includes(message.message.details.attemptId));
 	} finally {
 		await runtime.close();
 	}
@@ -206,38 +208,75 @@ test("an expanded wake does not show its attempt ID", async () => {
 
 // A wake that started must not stay "dispatching", which tells the user that it
 // probably never reached the agent.
-async function startedWhileStoreIsBroken(run) {
+async function startedWake(run) {
 	const timers = controlledTimers();
+	const errors = [];
+	const store = { transact: undefined };
 	let refresh;
 	const runtime = await harness(ROOT, exec, {
 		...timers.sandbox,
+		setTimeout: (callback, delay) => (delay === 1000 ? setTimeout : timers.sandbox.setTimeout)(callback, delay),
+		clearTimeout: (handle) => { timers.sandbox.clearTimeout(handle); clearTimeout(handle); },
 		setInterval: (callback, delay) => {
 			if (delay === 5000) refresh = callback;
 			return { unref() {} };
 		},
+		require: storeOverride(store),
 	});
-	const errors = [];
 	Object.assign(runtime.context, { hasUI: true, ui: { notify: (text, level) => { if (level === "error") errors.push(text); }, setWidget() {} } });
 	runtime.startsTurns = false;
 	try {
 		await runtime.start();
 		await runtime.call("schedule_task", { action: "prompt", schedule: "0.02s", prompt: "Check the PR" });
 		await timers.runNext(runtime);
-		const saved = fs.readFileSync(runtime.stateFile, "utf8");
-		fs.writeFileSync(runtime.stateFile, "{");
-		runtime.startTurn(triggered(runtime)[0].message);
-		await runtime.settle();
-		assert.equal(errors.length, 1);
-		assert.match(errors[0], /^Failed to record scheduled wake delivery/);
-		fs.writeFileSync(runtime.stateFile, saved);
-		await run(runtime, async () => { refresh(); await runtime.settle(); });
-		assert.equal(errors.length, 1);
+		await run({
+			runtime, store, errors,
+			start: () => runtime.startTurn(triggered(runtime)[0].message),
+			refresh: async () => { refresh(); await runtime.settle(); },
+			refreshOnly: async () => {
+				let done = false;
+				refresh().then(() => { done = true; });
+				await until(() => done, "the refresh to finish");
+			},
+		});
 	} finally {
+		store.transact = undefined;
 		await runtime.close();
 	}
 }
 
-test("a start that could not be saved is saved on the next refresh, once", () => startedWhileStoreIsBroken(async (runtime, refresh) => {
+function storeOverride(store) {
+	const extensionRequire = createRequire(path.join(ROOT, "extensions/scheduler/index.ts"));
+	return (id) => {
+		const module = extensionRequire(id);
+		if (id !== "./task-store.cjs") return module;
+		return {
+			...module,
+			createTaskStore: (options) => {
+				const real = module.createTaskStore(options);
+				store.real = real.transact;
+				return { ...real, transact: (mutator) => (store.transact ?? real.transact)(mutator) };
+			},
+		};
+	};
+}
+
+const failingTransact = async () => { throw new Error("disk full"); };
+// A write can also fail after the mutator ran.
+const failingWrite = (runtime) => async (mutator) => {
+	const { tasks, pendingWakes = [] } = JSON.parse(fs.readFileSync(runtime.stateFile, "utf8"));
+	await mutator(tasks, pendingWakes);
+	throw new Error("disk full");
+};
+
+test("a start that could not be saved is reported once and saved by a later refresh, once", () => startedWake(async ({ runtime, store, errors, start, refresh }) => {
+	store.transact = failingTransact;
+	start();
+	await runtime.settle();
+	await refresh();
+	await refresh();
+	assert.deepEqual(errors, ["Failed to record scheduled wake delivery: disk full"]);
+	store.transact = undefined;
 	await refresh();
 	assert.deepEqual(await dispositions(runtime), { history: ["delivered"], result: "delivered" });
 	const { revision } = JSON.parse(fs.readFileSync(runtime.stateFile, "utf8"));
@@ -245,22 +284,111 @@ test("a start that could not be saved is saved on the next refresh, once", () =>
 	assert.equal(JSON.parse(fs.readFileSync(runtime.stateFile, "utf8")).revision, revision);
 }));
 
-test("a start that could not be saved is saved at shutdown", () => startedWhileStoreIsBroken(async (runtime) => {
+test("a new failure after a successful save is reported again", () => startedWake(async ({ runtime, store, errors, start, refresh }) => {
+	for (let failures = 1; failures <= 2; failures++) {
+		store.transact = failingTransact;
+		start();
+		await runtime.settle();
+		assert.equal(errors.length, failures);
+		store.transact = undefined;
+		await refresh();
+	}
+}));
+
+test("a wake that starts while another start is being saved is saved too", () => startedWake(async ({ runtime, store, start }) => {
+	const [task] = await runtime.tasks();
+	const other = { ...task.history[0], attemptId: "other", wakeDisposition: "dispatching" };
+	const state = JSON.parse(fs.readFileSync(runtime.stateFile, "utf8"));
+	state.tasks[0].history.push(other);
+	fs.writeFileSync(runtime.stateFile, JSON.stringify(state));
+	const real = store.real;
+	store.transact = async (mutator) => {
+		store.transact = undefined;
+		await null;
+		runtime.startTurn({ details: { attemptId: "other" }, customType: "scheduled-task" });
+		return real(mutator);
+	};
+	start();
+	await runtime.settle();
+	assert.deepEqual((await dispositions(runtime)).history, ["delivered", "delivered"]);
+}));
+
+test("a start that could not be saved is saved at shutdown", () => startedWake(async ({ runtime, store, start }) => {
+	store.transact = failingTransact;
+	start();
+	await runtime.settle();
+	store.transact = undefined;
 	await runtime.events.session_shutdown({}, runtime.context);
 	assert.deepEqual(await dispositions(runtime), { history: ["delivered"], result: "delivered" });
 }));
 
-test("shutdown waits for a start that is still being saved", async () => {
-	const timers = controlledTimers();
-	const runtime = await harness(ROOT, exec, timers.sandbox);
-	runtime.startsTurns = false;
+test("shutdown waits for a start that is still being saved", () => startedWake(async ({ runtime, start }) => {
+	start();
+	await runtime.events.session_shutdown({}, runtime.context);
+	assert.deepEqual(await dispositions(runtime), { history: ["delivered"], result: "delivered" });
+}));
+
+test("a store that stays locked holds up neither the refresh nor the shutdown for long", () => startedWake(async ({ runtime, store, start, refreshOnly }) => {
+	let unlock;
+	let attempts = 0;
+	const locked = new Promise((resolve) => { unlock = resolve; });
+	const unlockAnyway = setTimeout(unlock, 3500);
+	store.transact = async () => { attempts++; await locked; throw new Error("locked"); };
 	try {
-		await runtime.start();
-		await runtime.call("schedule_task", { action: "prompt", schedule: "0.02s", prompt: "Check the PR" });
-		await timers.runNext(runtime);
-		runtime.startTurn(triggered(runtime)[0].message);
+		start();
+		start();
+		await refreshOnly();
+		const startedAt = Date.now();
 		await runtime.events.session_shutdown({}, runtime.context);
-		assert.deepEqual(JSON.parse(fs.readFileSync(runtime.stateFile, "utf8")).tasks[0].history.map((entry) => entry.wakeDisposition), ["delivered"]);
+		assert.ok(Date.now() - startedAt < 3000, "shutdown gave up on the store");
+		assert.equal(attempts, 1, "callers share one attempt");
+	} finally {
+		clearTimeout(unlockAnyway);
+		unlock();
+	}
+}));
+
+for (const [name, started, failure] of [
+	["already started", true, () => failingTransact],
+	["already started and the write failed last", true, failingWrite],
+	["starts later", false, () => failingTransact],
+]) test(`an interrupted follow-up whose delivery could not be saved is confirmed when it ${name}`, async () => {
+	const store = { transact: undefined };
+	let refresh;
+	const runtime = await harness(ROOT, exec, {
+		setInterval: (callback, delay) => {
+			if (delay === 5000) refresh = callback;
+			return { unref() {} };
+		},
+		require: storeOverride(store),
+	});
+	const task = core.createScheduledTask({
+		action: "shell", schedule: "1h", scope: "global", cwd: ROOT, command: "exit 3", wakeOn: "failure", failurePrompt: "Handle it",
+	});
+	core.markScheduledTaskRunning([task], task.id, new Date(), {
+		runOwner: { pid: DEAD_PID, sessionFile: runtime.context.sessionManager.getSessionFile(), attemptId: "attempt-1" },
+	});
+	fs.writeFileSync(runtime.stateFile, JSON.stringify({ version: 1, tasks: [task] }));
+	const push = runtime.messages.push.bind(runtime.messages);
+	runtime.messages.push = (sent) => {
+		store.transact = failure(runtime);
+		return push(sent);
+	};
+	try {
+		runtime.startsTurns = started ? "synchronously" : false;
+		await runtime.start();
+		assert.equal(triggered(runtime).length, 1);
+		store.transact = undefined;
+		assert.deepEqual(await dispositions(runtime), { history: ["dispatching"], result: "dispatching" });
+		if (!started) {
+			refresh();
+			await runtime.settle();
+			assert.deepEqual(await dispositions(runtime), { history: ["dispatching"], result: "dispatching" });
+			runtime.startTurn(triggered(runtime)[0].message);
+		}
+		refresh();
+		await runtime.settle();
+		assert.deepEqual(await dispositions(runtime), { history: ["delivered"], result: "delivered" });
 	} finally {
 		await runtime.close();
 	}
