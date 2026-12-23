@@ -115,7 +115,7 @@ Completed runs keep a compact history of the latest 10 attempts (timestamps, dur
 - `pending`: delivery is still waiting, for a busy turn to end or for an interrupted task's owning session to return.
 - `dispatching`: the wake was sent to an idle session, but Pi has not confirmed that its turn started. It normally becomes `delivered` moments later. Pi does not tell extensions when it rejects a send, so a wake that stays `dispatching` probably never reached the agent. It is not sent again, because the scheduler cannot rule out that it did.
 - `delivered`: Pi started a turn with the wake. This does not mean that the model answered or that the turn finished.
-- `failed`: Pi refused the wake immediately; the history includes the error.
+- `failed`: Pi refused the wake immediately; the history includes the error. If a prompt or message task is sent directly, without waiting, the run itself is recorded as an error instead.
 
 Versions up to 0.11.1 recorded `delivered` as soon as the wake was sent.
 

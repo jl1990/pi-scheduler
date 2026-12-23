@@ -178,3 +178,90 @@ test("a start for a task removed meanwhile is ignored", async () => {
 		await runtime.close();
 	}
 });
+
+// Expanded messages print their details. The attempt ID is only there for
+// message_start, so it must not show up in the conversation.
+test("an expanded wake does not show its attempt ID", async () => {
+	const theme = { fg: (_color, text) => text, bold: (text) => text };
+	const runtime = await harness(ROOT, exec);
+	try {
+		await runtime.start();
+		await runtime.call("schedule_task", { action: "prompt", schedule: "0.02s", prompt: "Check the PR" });
+		await runtime.call("schedule_task", { action: "message", schedule: "0.02s", message: "Look at CI", triggerTurn: true });
+		await until(() => triggered(runtime).length === 2, "both wakes sent");
+		await runtime.settle();
+		const render = (text) => {
+			const { message } = triggered(runtime).find((sent) => sent.message.content.includes(text));
+			assert.ok(message.details.attemptId);
+			return { message, text: runtime.messageRenderers["scheduled-task"](message, { expanded: true }, theme).text };
+		};
+		const prompt = render("Check the PR");
+		assert.equal(prompt.text, `scheduled ${prompt.message.content}`);
+		const message = render("Look at CI");
+		assert.deepEqual(Object.keys(JSON.parse(message.text.slice(message.text.indexOf("\n")))), ["task"]);
+	} finally {
+		await runtime.close();
+	}
+});
+
+// A wake that started must not stay "dispatching", which tells the user that it
+// probably never reached the agent.
+async function startedWhileStoreIsBroken(run) {
+	const timers = controlledTimers();
+	let refresh;
+	const runtime = await harness(ROOT, exec, {
+		...timers.sandbox,
+		setInterval: (callback, delay) => {
+			if (delay === 5000) refresh = callback;
+			return { unref() {} };
+		},
+	});
+	const errors = [];
+	Object.assign(runtime.context, { hasUI: true, ui: { notify: (text, level) => { if (level === "error") errors.push(text); }, setWidget() {} } });
+	runtime.startsTurns = false;
+	try {
+		await runtime.start();
+		await runtime.call("schedule_task", { action: "prompt", schedule: "0.02s", prompt: "Check the PR" });
+		await timers.runNext(runtime);
+		const saved = fs.readFileSync(runtime.stateFile, "utf8");
+		fs.writeFileSync(runtime.stateFile, "{");
+		runtime.startTurn(triggered(runtime)[0].message);
+		await runtime.settle();
+		assert.equal(errors.length, 1);
+		assert.match(errors[0], /^Failed to record scheduled wake delivery/);
+		fs.writeFileSync(runtime.stateFile, saved);
+		await run(runtime, async () => { refresh(); await runtime.settle(); });
+		assert.equal(errors.length, 1);
+	} finally {
+		await runtime.close();
+	}
+}
+
+test("a start that could not be saved is saved on the next refresh, once", () => startedWhileStoreIsBroken(async (runtime, refresh) => {
+	await refresh();
+	assert.deepEqual(await dispositions(runtime), { history: ["delivered"], result: "delivered" });
+	const { revision } = JSON.parse(fs.readFileSync(runtime.stateFile, "utf8"));
+	await refresh();
+	assert.equal(JSON.parse(fs.readFileSync(runtime.stateFile, "utf8")).revision, revision);
+}));
+
+test("a start that could not be saved is saved at shutdown", () => startedWhileStoreIsBroken(async (runtime) => {
+	await runtime.events.session_shutdown({}, runtime.context);
+	assert.deepEqual(await dispositions(runtime), { history: ["delivered"], result: "delivered" });
+}));
+
+test("shutdown waits for a start that is still being saved", async () => {
+	const timers = controlledTimers();
+	const runtime = await harness(ROOT, exec, timers.sandbox);
+	runtime.startsTurns = false;
+	try {
+		await runtime.start();
+		await runtime.call("schedule_task", { action: "prompt", schedule: "0.02s", prompt: "Check the PR" });
+		await timers.runNext(runtime);
+		runtime.startTurn(triggered(runtime)[0].message);
+		await runtime.events.session_shutdown({}, runtime.context);
+		assert.deepEqual(JSON.parse(fs.readFileSync(runtime.stateFile, "utf8")).tasks[0].history.map((entry) => entry.wakeDisposition), ["delivered"]);
+	} finally {
+		await runtime.close();
+	}
+});
