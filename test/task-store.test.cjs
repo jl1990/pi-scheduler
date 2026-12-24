@@ -382,6 +382,27 @@ test("a command lock can be reclaimed after two unchanged heartbeats", async (t)
 	await assert.rejects(store.tryLockCommand("id"), { code: "ENOENT" });
 });
 
+test("a peer removing a pending task clears its old lock observation", async (t) => {
+	const { stateFile, store, time, lock } = await commandLock(t);
+	const release = await store.tryLockCommand("id");
+	const path = await lock();
+	await release();
+	await mkdir(path);
+	await utimes(path, new Date(0), new Date(0));
+	const peer = createTaskStore({ stateFile });
+	const add = (tasks) => tasks.push({ id: "id", status: "pending" });
+	await peer.transact(add);
+	assert.equal(await store.tryLockCommand("id"), undefined);
+	await peer.transact((tasks) => tasks.pop());
+	await store.read();
+	time.ahead += 4100;
+	await peer.transact(add);
+	assert.equal(await store.tryLockCommand("id"), undefined, "a restored task needs a fresh observation");
+	await store.read();
+	time.ahead += 4100;
+	await (await store.tryLockCommand("id"))();
+});
+
 test("a command takes its lock again after the folder was replaced or out of reach", async (t) => {
 	const { dir, stateFile, store, locked, settle, pause, lock } = await commandLock(t);
 	const release = await store.tryLockCommand("id");
@@ -573,7 +594,7 @@ test("a peer checks a guard in the parent after the temporary directory becomes 
 	let inParent;
 	const mock = t.mock.method(fs, "mkdir", (file, callback) => {
 		if (dirname(file) === outside) return callback(Object.assign(new Error("read-only"), { code: "EROFS" }));
-		if (dirname(file) !== dir) inParent = file;
+		if (dirname(file) === dirname(dir)) inParent = file;
 		return original(file, callback);
 	});
 	const release = await store.tryLockCommand("id");

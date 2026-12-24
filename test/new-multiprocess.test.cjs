@@ -171,19 +171,22 @@ test("replacing tasks.json cannot start a second copy of a live command or block
 	}
 });
 
-for (const { name, fresh, ownerReadOnly, peerReadOnly, peerTmp, missingTmp } of [
+for (const { name, fresh, ownerReadOnly, peerReadOnly, peerTmp, missingTmp, alias } of [
 	{ name: "a running peer", fresh: false },
 	{ name: "a fresh peer", fresh: true },
+	{ name: "a fresh peer using a symlink to the state folder", fresh: true, alias: true },
 	{ name: "a fresh peer with another temporary directory", fresh: true, peerTmp: os.tmpdir() },
 	{ name: "a fresh peer that can write to the temporary directory when the owner cannot", fresh: true, ownerReadOnly: ["tmp"] },
 	{ name: "a fresh peer with a read-only parent and no temporary directory", fresh: true, ownerReadOnly: ["parent"], peerReadOnly: ["parent"], missingTmp: true },
 ]) test(`replacing the whole state folder keeps a single command running with ${name}`, async () => {
 	const h = await createMultiprocessHarness(ROOT, { missingTmp });
 	const owner = h.worker("owner", { readOnly: ownerReadOnly });
-	const peer = h.worker("peer", { readOnly: peerReadOnly, tmp: peerTmp });
+	const aliasDir = path.join(h.dir, "alias");
+	const peer = h.worker("peer", { readOnly: peerReadOnly, tmp: peerTmp, statePath: alias ? path.join(aliasDir, "tasks.json") : h.stateFile });
 	const finish = path.join(h.dir, "finish");
 	try {
 		await owner.call("start");
+		if (alias) await fs.symlink(path.dirname(h.stateFile), aliasDir, "dir");
 		if (!fresh) await peer.call("start");
 		await owner.call("schedule", {
 			action: "shell", schedule: "0.5s", scope: "global", wakeOn: "never",

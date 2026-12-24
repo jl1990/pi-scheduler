@@ -981,6 +981,19 @@ function refuseSpentMaxRuns(task, maxRuns) {
 	}
 }
 
+// What an update has to pass before a finished task can run again.
+function stepsToEnable(task, nowValue = new Date()) {
+	const steps = [];
+	try {
+		validateTaskSchedule(task.type, task.schedule, nowValue);
+	} catch {
+		steps.push("set a new schedule");
+	}
+	if (task.maxRuns !== undefined && task.runCount >= task.maxRuns) steps.push("raise maxRuns");
+	if (!canClaimTask(task, nowValue)) steps.push("renew expiresIn");
+	return [steps.join(", "), "pass enabled: true"].filter(Boolean).join(" and ");
+}
+
 function enableScheduledTask(tasks, idOrPrefix, nowValue = new Date()) {
 	const task = findTask(tasks, idOrPrefix);
 	if (!task) throw new Error(`Scheduled task not found: ${idOrPrefix}`);
@@ -1495,6 +1508,7 @@ function formatTaskList(tasks, nowValue = new Date(), options = {}) {
 module.exports = {
 	latestMissedCronRun,
 	findTask,
+	stepsToEnable,
 	VALID_ACTIONS,
 	VALID_TYPES,
 	VALID_STATUSES,

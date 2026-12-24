@@ -2073,7 +2073,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			});
 			if (params.action === "remove") forgetTask(task.id);
 			const finished = params.action === "update" && ["fired", "failed", "cancelled"].includes(task.status)
-				? `. The task is finished (${task.status}) and will not run; pass enabled: true to run it again.`
+				? `. The task is finished (${task.status}) and will not run; ${core.stepsToEnable(task)} to run it again.`
 				: "";
 			const silentPrompt = params.action === "update" && task.wakeOn === "never"
 				&& (params.followUpPrompt || params.successPrompt || params.failurePrompt)
