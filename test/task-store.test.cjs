@@ -4,7 +4,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { mkdtemp, mkdir, readFile, readdir, rm, rmdir, stat, symlink, utimes, writeFile } = require("node:fs/promises");
 const { homedir, tmpdir } = require("node:os");
-const { dirname, join, resolve } = require("node:path");
+const { basename, dirname, join, resolve } = require("node:path");
 const { spawn } = require("node:child_process");
 const { createRequire } = require("node:module");
 const { createTaskStore } = require("../extensions/scheduler/task-store.cjs");
@@ -499,6 +499,19 @@ test("a command stays locked if the folder above the state folder is restored to
 	await (await store.tryLockCommand("id"))();
 });
 
+test("a command stays locked for a peer with another path to the state folder and another temporary directory", async (t) => {
+	const { dir, outside, stateFile, store } = await commandLock(t);
+	const alias = join(outside, "alias");
+	await symlink(dir, alias);
+	const release = await store.tryLockCommand("id");
+	await rm(dir, { recursive: true });
+	await mkdir(dir);
+	process.env.TMPDIR = join(outside, "another");
+	await mkdir(process.env.TMPDIR);
+	assert.equal(await createTaskStore({ stateFile: join(alias, basename(stateFile)) }).tryLockCommand("id"), undefined);
+	await release();
+});
+
 test("a command runs if the home directory is the temporary directory, also through a link", async (t) => {
 	const { outside, home, store } = await commandLock(t);
 	process.env.HOME = join(home, "link");
@@ -565,7 +578,8 @@ test("a command cannot start unprotected when every external lock location fails
 	temporary = "ENOENT";
 	await assert.rejects(store.tryLockCommand("id"), (error) => {
 		assert.equal(error.commandLock, true);
-		assert.match(error.message, /must be able to create a folder in one of these/);
+		const [, places] = error.message.match(/must be able to create a folder in one of these: (.*)\.$/);
+		assert.equal(new Set(places.split(", ")).size, places.split(", ").length, "names each folder once");
 		for (const place of [dirname(dir), resolve(tmpdir()), resolve(homedir())]) assert.ok(error.message.includes(place), place);
 		return true;
 	});
@@ -657,7 +671,7 @@ test("a temporary directory that cannot hold a lock does not stop commands", asy
 		? callback(Object.assign(new Error(code), { code })) : original(file, callback));
 	for (code of ["EROFS", "ENOSPC"]) {
 		const release = await store.tryLockCommand("id");
-		assert.equal((await readdir(process.env.HOME)).length, 1);
+		assert.equal((await readdir(process.env.HOME)).length, 2);
 		assert.ok(await lock());
 		await release();
 	}

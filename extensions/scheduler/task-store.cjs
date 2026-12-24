@@ -183,15 +183,17 @@ function createTaskStore(options) {
 		const path = resolve(stateFile);
 		const folder = dirname(path);
 		const nameFor = (place) => ".pi-scheduler-run-" + identityOf(JSON.stringify([place, basename(path), id]));
-		// One name follows links, for a peer that reaches the folder by another path.
-		// The others do not, because a restore can switch a link. Two of the places
-		// can be the same folder, so their names differ. A guard in the state folder
-		// itself would be restored with it.
+		// The "real" names follow links, for a peer that reaches the folder by another
+		// path. The others do not, because a restore can switch a link. Two of the
+		// places can be the same folder, so all names differ. A guard in the state
+		// folder itself would be restored with it.
+		const real = nameFor(await realpath(folder).catch(() => folder)) + "-real";
 		const guards = [
 			resolve(tmpdir(), nameFor(folder)),
-			resolve(tmpdir(), nameFor(await realpath(folder).catch(() => folder)) + "-real"),
+			resolve(tmpdir(), real),
 			join(dirname(folder), nameFor(basename(folder))),
 			resolve(homedir(), nameFor(folder) + "-home"),
+			resolve(homedir(), real + "-home"),
 		].filter((file) => !file.startsWith(join(folder, sep)));
 		const inner = stateFile + ".run-" + identityOf(id);
 		const releases = [];
@@ -220,7 +222,7 @@ function createTaskStore(options) {
 			}
 			if (!guards.length) throw commandLockError(`Pi cannot protect commands while ${path} is not in a folder of its own. Move it to one.`);
 			if (!busy && !releases.length) {
-				throw commandLockError("Pi must be able to create a folder in one of these: " + guards.map((file) => dirname(file)).join(", ") + ".");
+				throw commandLockError("Pi must be able to create a folder in one of these: " + [...new Set(guards.map(dirname))].join(", ") + ".");
 			}
 			// Observe both heartbeats together after a crash.
 			const release = await tryLock(id, inner);
