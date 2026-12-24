@@ -3,7 +3,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
-const os = require("node:os");
 const path = require("node:path");
 const { createMultiprocessHarness } = require("./helpers/multiprocess-harness.cjs");
 
@@ -171,19 +170,22 @@ test("replacing tasks.json cannot start a second copy of a live command or block
 	}
 });
 
-for (const { name, fresh, ownerReadOnly, peerReadOnly, peerTmp, missingTmp, alias, link } of [
+for (const { name, fresh, ownerReadOnly, peerReadOnly, peerTmp, peerHome, missingTmp, alias, link } of [
 	{ name: "a running peer", fresh: false },
 	{ name: "a fresh peer", fresh: true },
 	{ name: "a fresh peer using a symlink to the state folder", fresh: true, alias: true },
 	{ name: "a fresh peer after a link to another folder took its place", fresh: true, link: true },
-	{ name: "a fresh peer with another temporary directory", fresh: true, peerTmp: os.tmpdir() },
+	{ name: "a fresh peer with another temporary directory", fresh: true, peerTmp: true },
+	{ name: "a fresh peer using a symlink with separate home and temporary directories", fresh: true, alias: true, peerTmp: true, peerHome: true },
 	{ name: "a fresh peer that can write to the temporary directory when the owner cannot", fresh: true, ownerReadOnly: ["tmp"] },
 	{ name: "a fresh peer with a read-only parent and no temporary directory", fresh: true, ownerReadOnly: ["parent"], peerReadOnly: ["parent"], missingTmp: true },
 ]) test(`replacing the whole state folder keeps a single command running with ${name}`, async () => {
 	const h = await createMultiprocessHarness(ROOT, { missingTmp });
+	const tmp = peerTmp ? await fs.mkdtemp(path.join(h.dir, "peer-tmp-")) : undefined;
+	const home = peerHome ? await fs.mkdtemp(path.join(h.dir, "peer-home-")) : undefined;
 	const owner = h.worker("owner", { readOnly: ownerReadOnly });
 	const aliasDir = path.join(h.dir, "alias");
-	const peer = h.worker("peer", { readOnly: peerReadOnly, tmp: peerTmp, statePath: alias ? path.join(aliasDir, "tasks.json") : h.stateFile });
+	const peer = h.worker("peer", { readOnly: peerReadOnly, tmp, home, statePath: alias ? path.join(aliasDir, "tasks.json") : h.stateFile });
 	const finish = path.join(h.dir, "finish");
 	try {
 		await owner.call("start");

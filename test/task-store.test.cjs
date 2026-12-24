@@ -382,6 +382,27 @@ test("a command lock can be reclaimed after two unchanged heartbeats", async (t)
 	await assert.rejects(store.tryLockCommand("id"), { code: "ENOENT", syscall: "mkdir" }, "a folder whose links cannot be read is no error of its own");
 });
 
+test("a peer removing a pending task clears its old lock observation", async (t) => {
+	const { stateFile, store, time, lock } = await commandLock(t);
+	const release = await store.tryLockCommand("id");
+	const path = await lock();
+	await release();
+	await mkdir(path);
+	await utimes(path, new Date(0), new Date(0));
+	const peer = createTaskStore({ stateFile });
+	const add = (tasks) => tasks.push({ id: "id", status: "pending" });
+	await peer.transact(add);
+	assert.equal(await store.tryLockCommand("id"), undefined);
+	await peer.transact((tasks) => tasks.pop());
+	await store.read();
+	time.ahead += 4100;
+	await peer.transact(add);
+	assert.equal(await store.tryLockCommand("id"), undefined, "a restored task needs a fresh observation");
+	await store.read();
+	time.ahead += 4100;
+	await (await store.tryLockCommand("id"))();
+});
+
 test("a command takes its lock again after the folder was replaced or out of reach", async (t) => {
 	const { dir, stateFile, store, locked, settle, pause, lock } = await commandLock(t);
 	const release = await store.tryLockCommand("id");
@@ -510,6 +531,17 @@ test("a command stays locked for a peer with another path to the state folder an
 	await mkdir(process.env.TMPDIR);
 	assert.equal(await createTaskStore({ stateFile: join(alias, basename(stateFile)) }).tryLockCommand("id"), undefined);
 	await release();
+});
+
+test("an alias to the parent does not make a command compete with its own lock", async (t) => {
+	const { dir, outside, stateFile } = await commandLock(t);
+	const alias = join(outside, "parent");
+	await symlink(dirname(dir), alias, "dir");
+	const store = createTaskStore({ stateFile: join(alias, basename(dir), basename(stateFile)) });
+	const release = await store.tryLockCommand("id");
+	assert.ok(release);
+	await release();
+	assert.deepEqual(await readdir(dirname(dir)), [basename(dir)]);
 });
 
 test("a command runs if the home directory is the temporary directory, also through a link", async (t) => {

@@ -104,7 +104,16 @@ function createTaskStore(options) {
 	// Can repair the state that a transaction starts from.
 	const prepare = options.prepare ?? (() => {});
 	// Sees each state that is read, and the state before and after each transaction.
-	const observe = options.observe ?? (() => {});
+	function observe(snapshot) {
+		// A peer may finish or remove a task before we retry its command lock.
+		if (contenders.size) {
+			const pending = new Set(snapshot.tasks.filter(task => task.status === "pending").map(task => task.id));
+			for (const id of contenders.keys()) {
+				if (!pending.has(id)) contenders.delete(id);
+			}
+		}
+		options.observe?.(snapshot);
+	}
 
 	async function readUnlocked() {
 		try {
@@ -187,14 +196,19 @@ function createTaskStore(options) {
 		// path. The others do not, because a restore can switch a link. Two of the
 		// places can be the same folder, so all names differ. A guard in the state
 		// folder itself would be restored with it.
-		const real = nameFor(await realpath(folder).catch(() => folder)) + "-real";
-		const guards = [
+		const target = await realpath(folder).catch(() => folder);
+		const real = nameFor(target) + "-real";
+		// The parent may be the only shared location. Resolve links above
+		// the state folder so both names collapse to one lock when equivalent.
+		const parent = target === folder ? dirname(folder) : await realpath(dirname(folder));
+		const guards = [...new Set([
 			resolve(tmpdir(), nameFor(folder)),
 			resolve(tmpdir(), real),
-			join(dirname(folder), nameFor(basename(folder))),
+			join(parent, nameFor(basename(folder))),
+			join(dirname(target), nameFor(basename(target))),
 			resolve(homedir(), nameFor(folder) + "-home"),
 			resolve(homedir(), real + "-home"),
-		].filter((file) => !file.startsWith(join(folder, sep)));
+		])].filter((file) => !file.startsWith(join(folder, sep)) && !file.startsWith(join(target, sep)));
 		const inner = stateFile + ".run-" + identityOf(id);
 		const releases = [];
 		const unlock = async () => {

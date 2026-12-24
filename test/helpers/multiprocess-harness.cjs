@@ -14,14 +14,14 @@ async function createMultiprocessHarness(root, { missingTmp = false } = {}) {
   const tmp = path.join(dir, "tmp");
   await fs.mkdir(home);
   if (!missingTmp) await fs.mkdir(tmp);
-  const env = { ...process.env, HOME: home, USERPROFILE: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp };
   const sessionFile = path.join(dir, "session.jsonl");
   const workerFile = path.join(root, "test/helpers/multiprocess-worker.cjs");
   const children = [];
-  function worker(name, { readOnly = [], tmp = env.TMPDIR, statePath = stateFile } = {}) {
+  function worker(name, { readOnly = [], tmp: workerTmp = tmp, home: workerHome = home, statePath = stateFile } = {}) {
+    const env = { ...process.env, HOME: workerHome, USERPROFILE: workerHome, TMPDIR: workerTmp, TMP: workerTmp, TEMP: workerTmp };
     const args = [root, statePath, sessionFile];
     for (const place of readOnly) args.push(`--read-only-${place}`);
-    const child = fork(workerFile, args, { env: { ...env, TMPDIR: tmp }, detached: true, stdio: ["ignore", "ignore", "inherit", "ipc"] });
+    const child = fork(workerFile, args, { env, detached: true, stdio: ["ignore", "ignore", "inherit", "ipc"] });
     const pending = new Map();
     let exited = false;
     const exitPromise = new Promise((resolve) => {
