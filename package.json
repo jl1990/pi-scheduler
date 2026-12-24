@@ -27,6 +27,8 @@
   ],
   "files": [
     "extensions/**/*",
+    "docs/*.md",
+    "docs/assets/pi-scheduler.svg",
     "README.md",
     "LICENSE.md"
   ],
