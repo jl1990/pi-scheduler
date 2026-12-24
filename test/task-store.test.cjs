@@ -338,12 +338,15 @@ async function commandLock(t) {
 	const dir = join(parent, "state");
 	await mkdir(dir);
 	const outside = await mkdtemp(join(tmpdir(), "pi-scheduler-outside-"));
-	const previous = process.env.TMPDIR;
-	process.env.TMPDIR = outside;
+	const home = await mkdtemp(join(tmpdir(), "pi-scheduler-home-"));
+	const previous = { TMPDIR: process.env.TMPDIR, HOME: process.env.HOME };
+	Object.assign(process.env, { TMPDIR: outside, HOME: home });
 	t.after(async () => {
-		if (previous === undefined) delete process.env.TMPDIR;
-		else process.env.TMPDIR = previous;
-		for (const path of [parent, outside]) await rm(path, { recursive: true, force: true });
+		for (const [name, value] of Object.entries(previous)) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		for (const path of [parent, outside, home]) await rm(path, { recursive: true, force: true });
 	});
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const now = performance.now.bind(performance);
@@ -362,7 +365,7 @@ async function commandLock(t) {
 	const pause = async () => {
 		for (const end = now() + 50; now() < end;) await new Promise(setImmediate);
 	};
-	return { dir, outside, stateFile, store, time, locked, settle, pause, lock: async () => join(dir, (await readdir(dir))[0]) };
+	return { dir, outside, home, stateFile, store, time, locked, settle, pause, lock: async () => join(dir, (await readdir(dir))[0]) };
 }
 
 test("a command lock can be reclaimed after two unchanged heartbeats", async (t) => {
@@ -478,13 +481,26 @@ test("a command lock that cannot be removed does not turn the end of the command
 });
 
 test("a command stays locked if the folder above the state folder is restored too", async (t) => {
-	const { dir, stateFile, store } = await commandLock(t);
+	const { dir, outside, stateFile, store } = await commandLock(t);
 	const release = await store.tryLockCommand("id");
 	await rm(dirname(dir), { recursive: true });
 	await mkdir(dir, { recursive: true });
 	assert.equal(await createTaskStore({ stateFile }).tryLockCommand("id"), undefined);
+	process.env.TMPDIR = join(outside, "another");
+	await mkdir(process.env.TMPDIR);
+	assert.equal(await createTaskStore({ stateFile }).tryLockCommand("id"), undefined, "a peer with another temporary directory");
 	await release();
 	await (await store.tryLockCommand("id"))();
+});
+
+test("a command runs if the home directory is the temporary directory, also through a link", async (t) => {
+	const { outside, home, store } = await commandLock(t);
+	process.env.HOME = join(home, "link");
+	await symlink(outside, process.env.HOME);
+	await (await store.tryLockCommand("id"))();
+	process.env.HOME = outside;
+	await (await store.tryLockCommand("id"))();
+	assert.deepEqual(await readdir(outside), []);
 });
 
 test("a read-only temporary directory still protects a restored folder through the parent", async (t) => {
@@ -685,6 +701,28 @@ test("a lock left by a crash in a place that became read-only does not stop the 
 	assert.equal(await createTaskStore({ stateFile: join(dir, "tasks.json") }).tryLockCommand("id"), undefined);
 	await taken();
 	assert.deepEqual(await readdir(dir), []);
+});
+
+test("old locks that cannot be removed and were noticed one after the other do not stop the command for ever", async (t) => {
+	const { dir, outside, store, time } = await commandLock(t);
+	const release = await store.tryLockCommand("id");
+	const guards = [];
+	for (const place of [outside, dirname(dir)]) guards.push(join(place, (await readdir(place)).find((name) => name.endsWith(".lock"))));
+	await release();
+	const fs = createRequire(require.resolve("proper-lockfile"))("graceful-fs");
+	const original = fs.rmdir;
+	const stuck = [];
+	t.mock.method(fs, "rmdir", (file, callback) => stuck.includes(file)
+		? callback(Object.assign(new Error("read-only"), { code: "EROFS", syscall: "rmdir" })) : original(file, callback));
+	for (const guard of guards) {
+		await mkdir(guard);
+		stuck.push(guard);
+		assert.equal(await store.tryLockCommand("id"), undefined, "it may still be alive");
+		time.ahead += 5_100;
+	}
+	assert.equal(await store.tryLockCommand("id"), undefined);
+	time.ahead += 5_100;
+	await (await store.tryLockCommand("id"))();
 });
 
 test("a command lock error names an old lock that cannot be deleted, and a state file without a folder", async (t) => {

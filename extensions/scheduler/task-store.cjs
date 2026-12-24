@@ -176,21 +176,21 @@ function createTaskStore(options) {
 	// across refreshes so a dead owner's lock eventually becomes reclaimable.
 	async function tryLockCommand(id) {
 		// A fresh peer can start before the first heartbeat notices a folder
-		// swap. Take guards outside that folder first: a restore of the folders
-		// above it does not reach the temporary directory, and a peer with another
-		// temporary directory finds the one in the parent. Keep the original
-		// lock for peers using older versions or a different mount path.
+		// swap. Take guards outside that folder first, in every place that can
+		// hold one: a restore can also replace the parent, and a peer can have
+		// another temporary or home directory. Keep the original lock for peers
+		// using older versions or a different mount path.
 		const path = resolve(stateFile);
 		const folder = dirname(path);
 		const key = identityOf(JSON.stringify([basename(folder), basename(path), id]));
 		const fallback = ".pi-scheduler-run-" + identityOf(JSON.stringify([path, id]));
-		// A fallback in the folder itself would be restored with it.
-		const last = resolve(homedir(), fallback);
-		const guards = [...new Set([
+		// Two of the places can be the same folder, so their names differ. A guard in
+		// the state folder itself would be restored with it.
+		const guards = [
 			resolve(tmpdir(), fallback),
 			join(dirname(folder), ".pi-scheduler-run-" + key),
-			last,
-		])].filter((file) => !file.startsWith(join(folder, sep)));
+			resolve(homedir(), fallback + "-home"),
+		].filter((file) => !file.startsWith(join(folder, sep)));
 		const inner = stateFile + ".run-" + identityOf(id);
 		const releases = [];
 		const unlock = async () => {
@@ -200,10 +200,7 @@ function createTaskStore(options) {
 		try {
 			let busy = false;
 			for (const file of guards) {
-				// Permissions can change during a restore, so respect a lease in
-				// the home directory even if it is not needed.
 				try {
-					if (file === last && (busy || releases.length) && !await guardExists(file)) continue;
 					const release = await tryLock(id, file);
 					if (release) releases.push(release);
 					else busy = true;
@@ -275,14 +272,14 @@ function createTaskStore(options) {
 		const watched = contenders.get(id) ?? new Map();
 		contenders.set(id, watched);
 		const fs = watched.get(file) ?? createLockFs(lockfileFs);
-		watched.delete(file);
+		watched.set(file, fs);
 		try {
 			release = await lock(fs);
 		} catch (error) {
 			if (error.code !== "ELOCKED") throw error;
-			watched.set(file, fs);
 			return undefined;
 		}
+		watched.delete(file);
 		return async () => {
 			ended = true;
 			await retaking;
