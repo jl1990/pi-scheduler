@@ -68,7 +68,10 @@ for (const mode of ["print", "json"]) {
 		for (let run = 1; run <= 2; run++) {
 			const h = await shared.open({ mode });
 			await h.start();
-			await until(async () => (await shared.read()).pendingWakes.length === 1, "the last chance of a task is used");
+			await until(async () => {
+				const { tasks, pendingWakes } = await shared.read();
+				return pendingWakes.length === 1 && tasks[2].runCount === 1;
+			}, "the last chance of a task is used and the text is sent");
 			await h.refresh();
 			await sleep(20);
 			await h.stop();
