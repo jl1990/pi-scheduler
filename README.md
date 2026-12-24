@@ -1,18 +1,31 @@
-# Pi Scheduler
+<p align="center">
+  <img src="docs/assets/pi-scheduler.svg" width="112" height="112" alt="Pi Scheduler">
+</p>
 
-**Run checks on a schedule. Wake the agent when there’s something to do.**
+<h1 align="center">Pi Scheduler</h1>
 
-Schedule shell commands, agent prompts, and reminders inside [Pi](https://github.com/earendil-works/pi). Commands run directly and bring their output back to the agent when your wake policy matches.
+<p align="center">
+  <strong>Run checks on a schedule. Wake the agent when there’s something to do.</strong><br>
+  Schedule shell commands, prompts and reminders inside <a href="https://github.com/earendil-works/pi">Pi</a>.<br>
+  Let routine checks run without spending a model turn on every result.
+</p>
 
-> “Run the tests every five minutes. Wake yourself if they fail. Stop after ten runs.”
+<p align="center">
+  <a href="#get-started"><strong>Get started</strong></a> ·
+  <a href="#run-tests-until-the-first-failure">Example</a> ·
+  <a href="#guides">Guides</a> ·
+  <a href="https://www.npmjs.com/package/@jl1990/pi-scheduler">npm</a>
+</p>
 
-## Why this package?
+<p align="center">
+  <a href="https://github.com/jl1990/pi-scheduler/releases/latest"><img alt="Latest release" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.github.com%2Frepositories%2F1289891434%2Freleases%2Flatest&amp;query=%24.tag_name&amp;label=release&amp;color=2674ba&amp;style=flat-square"></a>
+  <a href="https://github.com/jl1990/pi-scheduler/actions/workflows/test.yml"><img alt="Tests on main" src="https://github.com/jl1990/pi-scheduler/actions/workflows/test.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/jl1990/pi-scheduler/blob/main/LICENSE.md"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-7254b3?style=flat-square"></a>
+</p>
 
-Pi Scheduler focuses on **scheduled actions**: run a command, capture stdout/stderr, and trigger a follow-up on success or failure. Execution limits, persistent tasks, and atomic claims let multiple Pi processes share scheduled work.
+> Run the tests every five minutes. If they fail, show me what broke and stop polling. Stop after ten runs even if they all pass.
 
-Prompt loops suit checks that need agent judgment every time. Broader packages such as [pi-loop](https://github.com/trvon/pi-loop) also provide workflows, event triggers, orchestration, and command monitoring. Choose Pi Scheduler when you want a focused scheduler for commands, prompts, and reminders.
-
-**Pi must be running for tasks to fire.** Tasks persist across restarts, but this package does not run an always-on daemon.
+**Pi must be running for tasks to fire.** Tasks survive restarts. When Pi starts again, it checks for missed work.
 
 ## Get started
 
@@ -20,7 +33,9 @@ Prompt loops suit checks that need agent judgment every time. Broader packages s
 pi install npm:@jl1990/pi-scheduler
 ```
 
-Restart Pi or run `/reload`. After an upgrade, restart every open Pi: `/reload` can leave parts of the old version loaded. Ask for a scheduled task in plain language, or try:
+Restart Pi or run `/reload` after installation. **After an upgrade, restart every open Pi instance** so they all use the same code and locking rules.
+
+Try these commands in a saved Pi session.
 
 ```text
 /remind 20m take a break
@@ -28,11 +43,11 @@ Restart Pi or run `/reload`. After an upgrade, restart every open Pi: `/reload` 
 /schedules
 ```
 
-A compact widget below the editor shows how many tasks are scheduled and the next three. It starts expanded by default; click it (in Pi's default fullscreen mode) or run `/schedule-widget toggle` to collapse it to a single line with the next task. Changes made with `/schedule-widget` or by clicking the widget persist across restarts in `widget.json` beside `tasks.json` (`widget-preference.json` if the state file is itself named `widget.json`). The scheduler refuses to replace a `widget.json` that looks like task state, for example another Pi's, and reports the failed save instead. It checks and writes under the same file lock the task state uses, so another Pi cannot write its tasks there in between. Set `PI_SCHEDULER_WIDGET` to `collapsed`, `expanded`, or `off` to choose the startup mode explicitly.
+The reminder shows a notification. The prompt starts an agent turn. The last command lists your active tasks. A widget below the editor shows the next three. Click it in fullscreen mode or run `/schedule-widget toggle` to collapse it.
 
-## Example: run tests, investigate failures
+## Run tests until the first failure
 
-Ask Pi to schedule this, or use these arguments with its `schedule_task` tool:
+Ask Pi in plain language using the example above, or supply these arguments to the `schedule_task` tool.
 
 ```json
 {
@@ -43,147 +58,68 @@ Ask Pi to schedule this, or use these arguments with its `schedule_task` tool:
   "timeoutMs": 120000,
   "wakeOn": "failure",
   "failurePrompt": "Review the test output, diagnose the failure, and report the cause.",
+  "stopOn": "failure",
   "maxRuns": 10,
   "scope": "cwd"
 }
 ```
 
-Use a test command that finishes rather than entering watch mode. Every five minutes, the scheduler runs it and captures the result:
-
-- **Pass:** no agent turn and no start or completion notices (runs still update the widget and task history; pass `quiet: false` to restore notices).
-- **Non-zero exit or timeout:** wake the agent with stdout/stderr to investigate.
-- **Ten executions:** disable the task automatically.
-
-For recurring shell tasks, `stopOn` may be `success`, `failure`, or `never` (the default). It disables recurrence after the matching result; non-zero exits, timeouts, and killed commands count as failures. A run interrupted because Pi exited has no result, so `stopOn` ignores it, although it counts towards `maxRuns`. `stopOn` is independent of `wakeOn`.
-
-Recurring tasks do not stop when an external goal completes unless configured with `stopOn`. Cancel them when finished, or bound them with `maxRuns`.
-
-Use `expiresIn: "2h"` to stop starting new runs after two hours. The absolute deadline persists across restarts. Expiry is silent and visible as `expired` in task history; an already-running command finishes with its usual wake policy. Renew an expired task with a new `expiresIn`, or set it to `null` in `manage_scheduled_task` to clear the deadline and resume it.
-
-## Scheduling options
-
-| Option | Choices |
-| --- | --- |
-| Action | `shell` runs a command; `prompt` wakes the agent; `notify` shows a reminder; `message` adds a custom message |
-| Schedule | `once`: `5m`, `tomorrow at 9am`, ISO datetime; `interval`: `30s`, `5m`, `1h`; `cron`: `0 0 9 * * 1-5` (weekdays at 9am) |
-| Scope | `session` (default): creating session; `cwd`: sessions in the project directory where the task was created, even if its command runs in another `cwd`; `global`: any session |
-| Limits | `maxRuns` caps executions, and a task that reached it needs a higher `maxRuns` to run again (one that 0.11.1 enabled without it is stopped when its state is loaded); `timeoutMs` bounds each shell command (at most about 24 days); `expiresIn` sets a positive lifetime (for example `2h`) |
-| `stopOn` | For shell actions, stop recurrence after `success`, `failure`, or `never` (default) |
-| `quiet` | For shell actions, suppress start notifications and non-waking completion notices; defaults to `true` for recurring (`interval`/`cron`) tasks whose `wakeOn` is not `always`; update with `quiet: null` to return to that default |
-| `backoff` | Interval-only `{ "factor": 2, "maxInterval": "15m" }` grows the delay after each execution, up to the cap |
-
-Backoff applies to every outcome and persists across restarts. Updating the schedule or backoff, or explicitly enabling a task, resets the delay to the base interval. Set `backoff: null` to return to a fixed interval; remove it explicitly when switching to cron or once. Execution limits still count runs normally.
-
-Cron uses `croner`; six-field expressions with seconds are recommended. Malformed tokens like `3*` or `SUN6` are rejected rather than interpreted as a different schedule. Use `session` scope when a follow-up must return to a specific session. For shared scopes, the process that claims the task receives the follow-up. In print and JSON mode (`pi -p`, `pi --mode json`), Pi runs only the tasks of its own session: `cwd` and `global` tasks are left for a session that can deliver their follow-up. Programs that embed Pi through its SDK count as print mode unless they set a mode when they bind extensions.
-
-### Shell wake policy
-
-| `wakeOn` | Wake the agent when… |
-| --- | --- |
-| `failure` | The command exits non-zero or is killed/times out |
-| `success` | The command exits 0 without being killed |
-| `always` | Any run finishes |
-| `never` | Never; just record the result |
-| `change` | After the first run, when stdout, stderr, exit status, or killed/timeout state changes |
-
-Use `successPrompt` or `failurePrompt` for outcome-specific instructions, or `followUpPrompt` for either outcome. The wake policy is checked first. Without an explicit policy, supplying a prompt defaults to `always`; otherwise the default is `never`. An explicit matching policy without a custom prompt uses a default review instruction. Adding a prompt to an existing task does not change its `wakeOn`.
-
-Recurring (`interval` and `cron`) shell tasks with `wakeOn` other than `always` run quietly by default: neither the start notification nor the non-waking completion message is emitted, so repeated polling runs do not grow session context or scrollback. One-shot (`once`) tasks keep both notices by default, since their single completion message is the only report of how the command finished. Run history (`list_scheduled_tasks` with `includeHistory: true`, which shows each run's exit code), the scheduler widget, and waking runs are unaffected. When a quiet run that does not wake the agent changes outcome, the scheduler shows a UI-only notification that never enters the session: a warning when the command starts failing (with its exit code; informational for `wakeOn: "success"`, where failing is the waiting state) and an informational notice when it passes again. A first run is reported only if it fails, and runs with an unchanged outcome stay silent. Pass `quiet: false` to opt back into start and completion notices, or `quiet: true` on a `wakeOn: "always"` task to suppress the start notification. Terminal control codes are removed from command output before it is stored, shown or sent to the agent.
-
-When a wake fires while the agent is busy, the scheduler holds it until the turn settles and the session is idle rather than pushing it into Pi's follow-up queue, so aborting a turn (Esc or `ctx.abort()`) or editing queued drafts with Alt+Up cannot move a scheduled wake into the input editor or discard it. Held wakes are recorded as `pending` until sent to an idle session. Wakes and due prompts also wait while Pi prepares a prompt you just sent (at most 30 seconds) or launches. If the session ends first, a prompt task stays pending for the next session that can run it. Quitting or switching sessions discards the held wakes and marks them `session-suppressed`. `/reload` keeps them, and the wake of a command that was running, and delivers them afterwards. Print and JSON mode never start a turn: the session's prompt tasks and the wakes of its commands wait until it is opened again. Both need a session file. If the scheduler cannot save that suppression before Pi exits or you return to the session, the wake is delivered when the session resumes.
-
-For sessions with a session file, the scheduler saves pending wakes in `tasks.json` in the same transaction as the completed run. This includes shell results awaiting dispatch, prompts held while busy, and held messages that trigger a turn. The queue retains the original content, including any shell output in the wake, independently of the ten-entry run history. Sessions without a session file keep held wakes in memory only. The scheduler writes `tasks.json` readable only by your user, because it holds prompts and command output.
-
-After a crash, only the session that ran the task can recover its pending wakes, even for global and directory-scoped tasks. Recovery retries the notification without running the command again. If Pi exits after accepting a wake but before the scheduler saves the acknowledgement, the notification may arrive twice. An explicit delivery error is recorded as `failed` and is not retried.
-
-The scheduler identifies a wake owner by process ID and scheduler instance ID. A restarted Pi can recover a wake even when it gets the same process ID as before. The same holds for a task left running by a Pi that crashed. If the OS gives a dead owner's process ID to another program, Linux detects it; on other systems, or when the owner ran in another container, the wake or task looks owned until that program ends. At session startup and on each periodic refresh, the scheduler discards wakes older than seven days and records `wake=expired` in the run history, unless a scheduler in the same Pi process holds them. A scheduler in another process that still holds such a wake in memory delivers it anyway. This does not expire the task itself. Older records without a creation date get a full seven days starting at migration.
-
-`change` stores a SHA-256 fingerprint of the complete shell result, before truncation and before terminal control codes are removed, in task state. The first run establishes the baseline without waking; repeated identical results stay quiet. Editing the command, working directory, or opting into `change` starts a new baseline. If that first run matches `stopOn`, the task stops silently; use `success` or `failure` when the stopping result must wake the agent.
-
-**Exit status matters.** A command that prints a failed CI pipeline may still exit 0. For CI polling, use a command or wrapper that maps pipeline states to the intended exit status; pending is not automatically a separate state.
-
-## Manage tasks
-
-Ask Pi to list, update, disable, or remove tasks. Its tools are `schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`, and `manage_scheduled_task`.
-
-Cancelling, disabling, or removing a running shell task requests a stop through Pi's executor. This also works after `/reload` or a session switch. For a shared task running in another Pi process, the owner sees the request on its next state refresh. If the stop is recorded before completion, no command result or follow-up is sent. When retained, the stopped attempt appears as `cancelled` in history and does not consume `maxRuns`. Re-enabling a task lets future attempts run; it does not undo a stop already requested for the old attempt.
-
-Pi's executor signals the direct shell process; commands that launch separate subprocesses can leave those subprocesses running. Stopping cannot undo side effects that have already happened. An expiry deadline still prevents new starts rather than stopping an in-flight command.
-
-Completed runs keep a compact history of the latest 10 attempts (timestamps, duration, outcome, and wake disposition). Use `list_scheduled_tasks` with `includeHistory: true` (and optionally `id`) to inspect it; the default listing remains compact. The wake dispositions that track delivery are:
-
-- `pending`: delivery is still waiting: for a busy turn to end, for `/reload` to finish, or for the owning session to be opened again.
-- `dispatching`: the wake was sent to an idle session, but Pi has not confirmed that its turn started. It normally becomes `delivered` moments later. Pi does not tell extensions when it rejects a send, so a wake that stays `dispatching` probably never reached the agent. It is not sent again, because the scheduler cannot rule out that it did.
-- `delivered`: Pi started a turn with the wake. This does not mean that the model answered or that the turn finished.
-- `failed`: Pi refused the wake immediately; the history includes the error. If a prompt or message task is sent directly, without waiting, the run itself is recorded as an error instead.
-
-Versions up to 0.11.1 recorded `delivered` as soon as the wake was sent.
+Use a test command that exits on completion. Here’s how a session might unfold.
 
 ```text
-/schedules                       # active tasks
-/schedules all                   # include inactive tasks
-/schedules history               # show compact run history
-/schedule-cancel <id-or-prefix>
-/schedule-enable <id-or-prefix>
-/schedule-disable <id-or-prefix>
-/schedule-remove <id-or-prefix>
-/schedule-cleanup
-/schedule-widget [on|off|collapse|expand|toggle]
+09:05   ✓ Pass      Record the result quietly
+09:10   ✓ Pass      Keep polling
+09:15   ✗ Exit 1    Stop polling and wake Pi with the test output
 ```
 
-To create tasks directly:
+A timeout also counts as a failure. After ten runs the task stops even if every run passed.
 
-```text
-/schedule [notify|prompt|shell|message] [once|interval|cron|every] <schedule> :: <payload>
-```
+`wakeOn` controls when the agent gets involved. `stopOn` controls when polling ends. To keep checking after a failure, omit `stopOn`. To bound the lifetime of a task, add `"expiresIn": "2h"`. A command already running at the deadline can finish.
 
-Task ids accept a unique prefix; an ambiguous prefix is rejected. `::` is optional for one-shot and interval schedules (`/schedule prompt every 5m check CI`) but required for cron. A date-only schedule such as `2026-12-01` means local midnight. A date with other words in it (`end of March 2027`), or a day that does not exist (February 30), is rejected. Without `::`, the longest start of the text that is a valid time is the schedule and the rest is the payload. Many payloads that start with an unread part of the time, as in `10:00 Dec 25 pay rent` or `10:00 CET call`, are rejected, but not all (`10:00 tomorrow call`). If the payload starts with a date or a time, put `::` before it. Commands, prompts, and messages keep their line breaks and spacing.
+## Choose when to wake the agent
 
-## Persistence and recovery
-
-Tasks live in `~/.pi/agent/state/scheduler/tasks.json` (or `PI_SCHEDULER_STATE_FILE`). The `widget.json` preferences live beside it. Pi processes share the state through atomic transactions and refresh it every five seconds.
-
-You can delete `tasks.json` or restore it from a backup while Pi runs. A command that is still running is not started a second time: it holds a lock beside `tasks.json` and others outside that folder (in the system temporary directory, the parent of that folder, and your home directory, wherever Pi can create one). If the path passes through a symbolic link, Pi also tries to lock beside it. Before switching a link, make sure all instances share a writable lock location outside the tree being replaced. If Pi cannot check or create these locks, it leaves the shell task pending and names the directory in an error; restore access to it, or start every Pi with a `TMPDIR` that it can open. Restoring a backup can replay completed work. Restart every Pi after upgrading, so that all of them use the locks.
-
-A reported loss of the state lock fails the affected transaction instead of terminating Pi. Background storage failures are contained: failed claims retry after a successful refresh rather than immediately, and attempts unable to save completion or failure are recovered as interrupted once storage is available.
-
-Overdue one-shot and interval tasks run on restart, and within a few seconds after the computer wakes from sleep. At startup, and when an occurrence is missed while Pi runs, cron catches up the most recent missed occurrence per task, newest first, within the limits below. A recurring task over the limit runs at its next occurrence. One with no occurrence left stays pending: a later session runs it within its own limits, or ends it as `failed` once it is outside the time window or catch-up is disabled.
-
-| Environment variable | Default |
+| Shell policy | When Pi starts a follow-up turn |
 | --- | --- |
-| `PI_SCHEDULER_CATCHUP_WINDOW_H` | `24` hours |
-| `PI_SCHEDULER_CATCHUP_MAX` | `5` tasks per session start (a `/reload` is one too), including those caught up later in that session; `0` disables cron catch-up |
+| `failure` | The command exits nonzero, times out or is killed. |
+| `success` | The command exits with code zero without being killed. |
+| `always` | Each time a command returns a result. |
+| `never` | No follow-up. The result still appears in history. |
+| `change` | Standard output, standard error, exit code or killed status differs from the previous run. The first run sets the baseline. |
 
-Set `PI_SCHEDULER_WIDGET` to `collapsed`, `expanded`, or `off` (case-insensitive) to set the widget's startup mode. When set to a valid value, it overrides `widget.json` when Pi starts and on `/reload`. `/schedule-widget` and click toggles still work live, and a session switch (`/new`, `/resume`, `/fork`) keeps the current mode instead of re-applying the variable; unset or unrecognized values fall back to `widget.json`, then `expanded`.
+When creating a shell task, a follow-up prompt defaults `wakeOn` to `always`. Otherwise it defaults to `never`. Set the policy explicitly when you only want certain results. For CI checks, make sure your command returns a meaningful exit code. Printing “failed” and exiting zero counts as success.
 
-Interrupted executions are recorded as failed: one-shot tasks are not retried (unless you rescheduled them while they ran), while recurring tasks are rescheduled. For an interrupted one-shot shell attempt, `wakeOn: "failure"` or `"always"` queues a follow-up for the persisted Pi session that actually ran it (even for `cwd` and `global` tasks). If another session recovers the task first, the follow-up stays pending until its owner returns. A task that was rescheduled while it ran gets no such follow-up, as it runs again. It uses `failurePrompt`, then `followUpPrompt`, then the default instruction. If the policy does not wake the agent (`never`, `success`, or `change`), the owner instead gets a message in the session without starting a turn, recorded as `wake=notified` in task history. An interruption is not evidence of success or of a changed result. No message is sent when the execution owner cannot be identified.
+## Manage tasks in Pi
 
-The follow-up reports an unknown command outcome, not a confirmed exit code or termination. Delivery is attempted at most once: if Pi exits during dispatch or rejects the send, history remains at `wake=dispatching` rather than risking a duplicate wake. Shell commands run with your local user permissions.
-
-## Development
-
-The extension lives in `extensions/scheduler/`. Start with `index.ts` to see how each Pi instance connects the modules.
-
-| Change | Where to start |
+| Command | Purpose |
 | --- | --- |
-| Scheduling rules, state transitions and persisted task validation | `domain/`, exposed through `scheduler-core.cjs` |
-| Command and tool behavior | `commands.ts` and `tools.ts` share operations in `task-actions.ts` |
-| Session startup, shutdown and prompt handling | `session-lifecycle.ts` and `turns.ts` |
-| Timers, cron catch-up and task execution | `scheduler.ts` and `task-executor.ts` |
-| Wake recovery, delivery and confirmation | `wake-delivery.ts` and `wake-confirmation.ts` |
-| Task snapshots, locking and coordination | `runtime.ts`, `task-store.cjs` and `scheduler-coordination.cjs` |
-| Rendering and widget preferences | `messages.ts`, `widget.ts` and `widget-store.cjs` |
+| `/remind 20m take a break` | Show a one-time reminder. |
+| `/schedule prompt tomorrow at 9am :: Review open PRs` | Ask the agent to act later. |
+| `/schedules` | List active tasks and their IDs. |
+| `/schedules all` | Include inactive tasks. |
+| `/schedules history` | Inspect the last ten attempts per task, including exit codes and wake status. |
+| `/schedule-disable <id>` | Pause a task. |
+| `/schedule-enable <id>` | Resume an eligible task. |
+| `/schedule-cancel <id>` | Cancel a task and keep its record. |
+| `/schedule-remove <id>` | Delete a task. |
+| `/schedule-cleanup` | Remove disabled and finished tasks visible in this session. |
+| `/schedule-widget toggle` | Switch between the expanded and compact views. |
 
-See [the test guide](test/README.md) for coverage, isolated fixtures and real Pi tests.
+A unique ID prefix works too. You can also ask Pi to manage tasks using `schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task` and `manage_scheduled_task`.
 
-```bash
-pnpm install
-pnpm test
-PI_SCHEDULER_LIVE_TESTS=1 node --test test/live-*.test.cjs
-pnpm pack --dry-run
-PI_OFFLINE=1 pi --no-extensions -e ./extensions/scheduler/index.ts --list-models __unlikely_model_filter__
-```
+## Before scheduling unattended work
 
-Published GitHub Releases trigger the [npm publishing workflow](.github/workflows/publish-npm.yml), which tests, checks package contents, and publishes with provenance.
+- **Choose the right session.** The default `session` scope needs a saved session. With `cwd` or `global`, the Pi instance that claims a task receives its follow-up.
+- **Check permissions and output.** Shell commands run with your local permissions. Output can be stored in `tasks.json` and sent to the model. Avoid printing secrets.
+- **Bound recurring work.** Use `maxRuns`, `expiresIn` or `stopOn`. Cancelling requests a stop, but child processes may survive and completed side effects remain.
+- **Check delivery in history.** A busy Pi holds wakes until it is idle. `delivered` means Pi started a turn. A model response can still fail.
 
-[MIT license](LICENSE.md)
+## Guides
+
+- [Scheduling](https://github.com/jl1990/pi-scheduler/blob/main/docs/scheduling.md) covers command syntax, cron, scope, limits and backoff.
+- [Wake policies](https://github.com/jl1990/pi-scheduler/blob/main/docs/wake-policies.md) explains quiet runs, prompts and delivery states.
+- [Configuration](https://github.com/jl1990/pi-scheduler/blob/main/docs/configuration.md) lists environment variables and widget settings.
+- [Persistence and recovery](https://github.com/jl1990/pi-scheduler/blob/main/docs/persistence.md) covers restarts, shared tasks and backups.
+
+The npm package includes these guides in `docs/` for offline use.
+
+[Contributing](https://github.com/jl1990/pi-scheduler/blob/main/CONTRIBUTING.md) · [MIT license](https://github.com/jl1990/pi-scheduler/blob/main/LICENSE.md)
