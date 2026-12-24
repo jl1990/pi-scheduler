@@ -82,3 +82,31 @@ for (const kind of ["task", "wake", "refresh"]) {
 		}
 	});
 }
+
+test("the harness shares imported modules and sandbox overrides within each extension instance", async t => {
+	const root = await fs.mkdtemp(resolve(require("node:os").tmpdir(), "pi-loader-"));
+	t.after(() => fs.rm(root, { recursive: true, force: true }));
+	await fs.writeFile(resolve(root, "shared.ts"), `
+		export const identity: string = randomUUID();
+		export function read() { return require("./store.cjs").value; }
+	`);
+	await fs.writeFile(resolve(root, "adapter.ts"), `
+		import { identity } from "./shared.ts";
+		export const original = identity;
+	`);
+	const entry = resolve(root, "index.ts");
+	await fs.writeFile(entry, `
+		import { original } from "./adapter.ts";
+		import { identity, read } from "./shared.ts";
+		export default function schedulerExtension(pi: any) { pi.record(original, identity, read()); }
+	`);
+	const { loadExtension } = require("./helpers/load-extension.cjs");
+	let id = 0;
+	const records = [];
+	for (const value of ["a", "b"]) {
+		loadExtension(entry, { randomUUID: () => ++id, require: () => ({ value }) })({
+			record: (...args) => records.push(args),
+		});
+	}
+	assert.deepEqual(records, [[1, 1, "a"], [2, 2, "b"]]);
+});

@@ -24,12 +24,18 @@ The live tests load the extension through Pi, inspect its registered schemas, an
 
 The unit harness fails any test in which the scheduler sends a user message: wakes must always be custom `scheduled-task` messages. It emits `message_start` for each wake, as Pi does when a turn starts; set `runtime.startsTurns = false` to reproduce a run that Pi rejects without telling the extension.
 
+## Finding tests
+
+- The `core-*.test.cjs` suites exercise parsing, validation, task transitions, restoration and output through the public CommonJS entry point.
+- The `lifecycle-*.test.cjs` suites control timers and store transactions with `helpers/lifecycle-runtime.cjs`. For simultaneous extension instances over a single file, use `helpers/shared-state.cjs`.
+- Both runtime fixtures load the extension through `helpers/load-extension.cjs`. Use named imports for local TypeScript dependencies and keep the default export in `index.ts`. Pi and platform bindings come from the sandbox. Each extension gets its own module cache.
+
 ## Coverage
 
-`pnpm test:coverage` runs the unit suite (not the live tests, whose Pi-loaded copy of `index.ts` would distort the numbers) and fails below 100% lines, branches and functions. Code that cannot run is removed; what remains uncoverable (hand-edited or legacy state, cross-process races, the croner child-process fallback) carries a `node:coverage` comment with its reason. CI enforces the gate on Node 26, where those comments count for branches and functions; the lcov reporter still lists ignored branches.
+`pnpm test:coverage` runs the unit suite (not the live tests, whose Pi-loaded copy of `index.ts` would distort the numbers) and fails below 100% lines, branches and functions. Code that cannot run is removed; what remains uncoverable (hand-edited or legacy state and cross-process races) carries a `node:coverage` comment with its reason. CI enforces the gate on Node 26, where those comments count for branches and functions; the lcov reporter still lists ignored branches.
 
 Node merges the coverage files of each test process in directory order, and the merged branch count depends on that order. If your temporary directory is on ext4, a run can report a covered branch as missing. Put it on tmpfs to get a stable result, as CI does: `TMPDIR=/dev/shm pnpm test:coverage`.
 
-Races around shared state are driven deterministically by wrapping the store through the harness's `require` override (see `test/lifecycle-branches.test.cjs` and `test/interrupted-wake-race.test.cjs`).
+Races around shared state are driven deterministically by wrapping the store through the harness's `require` override (see `test/helpers/lifecycle-runtime.cjs` and `test/interrupted-wake-race.test.cjs`).
 
 These tests do not prove exactly-once wake delivery across crashes, nor do they exercise a real model's response to a wake.
