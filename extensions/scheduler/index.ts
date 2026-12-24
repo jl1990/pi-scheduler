@@ -853,7 +853,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 						expectedNextRun: task.nextRun ?? task.dueAt,
 						occurrence: missedAt.toISOString(),
 					});
-					// A lock held by another Pi costs no slot. Try the next task in
+					// An unavailable command lock costs no slot. Try the next task in
 					// this batch before its window closes, keeping waiting prompts' slots.
 					if (claimed === COMMAND_BUSY) {
 						if (next < eligible.length) overdue.push(eligible[next++]);
@@ -1389,14 +1389,14 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 					task = await claim();
 				} catch (error: any) {
 					if (error?.commandLock) {
-						// Nothing was claimed. The next refresh tries again.
+						// Leave the command pending. Cron can use the slot for another task.
 						rescheduleImmediately = false;
 						rescheduleAfterRefresh = true;
 						if (lockFailures.get(taskId) !== error.message) {
 							lockFailures.set(taskId, error.message);
 							await runInBackground(() => { throw error; }, ctx, generation, `Scheduled task ${taskId} has not started`);
 						}
-						return false;
+						return claimOptions ? COMMAND_BUSY : false;
 					}
 					if (error !== COMMAND_BUSY) throw error;
 					busy = true;

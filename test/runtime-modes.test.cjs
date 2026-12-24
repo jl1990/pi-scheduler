@@ -581,6 +581,38 @@ for (const waiting of [false, true]) test(`a busy cron command leaves its catch-
 	assert.deepEqual(ran, ["next"], "releasing the lock does not grant another slot");
 });
 
+test("a command lock error leaves the last cron catch-up slot for a notification", async (t) => {
+	const shared = await sharedState(t, { tasks: [
+		missed(30, overdueShell),
+		missed(3593, { action: "notify", message: "reminder" }),
+		missed(3595, { action: "notify", message: "over limit" }),
+	] });
+	let ahead = 0;
+	const h = await shared.open({
+		env: { PI_SCHEDULER_CATCHUP_WINDOW_H: "1", PI_SCHEDULER_CATCHUP_MAX: "1" },
+		sandbox: { Date: clock(() => ahead) },
+		modules: {
+			"./task-store.cjs": (mod) => ({
+				createTaskStore(options) {
+					return { ...mod.createTaskStore(options), async tryLockCommand() {
+						throw Object.assign(new Error("Cannot check lock"), { commandLock: true });
+					} };
+				},
+			}),
+		},
+	});
+	const notices = [];
+	h.context.hasUI = true;
+	h.context.ui = { notify: (text) => notices.push(text), setWidget() {} };
+	await h.start();
+	await h.settle();
+	ahead = 10_000;
+	await h.refresh();
+	await h.settle();
+	assert.deepEqual(notices.filter((text) => text === "reminder"), ["reminder"]);
+	assert.deepEqual((await shared.read()).tasks.map((task) => task.runCount), [0, 1, 0]);
+});
+
 for (const slots of [1, 2]) test(`a cron command that is no longer busy does not take the slot of a waiting prompt: ${slots} left`, async (t) => {
 	const busy = missed(30, overdueShell);
 	const shared = await sharedState(t, { tasks: [busy, missed(60, overduePrompt), missed(90, { ...overdueShell, command: "next" })] });
