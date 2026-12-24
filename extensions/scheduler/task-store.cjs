@@ -162,13 +162,7 @@ function createTaskStore(options) {
 		const before = commits.count;
 		const snapshot = await readUnlocked();
 		// It may be older than what a transaction reported in the meantime.
-		if (commits.count === before) {
-			// A peer may have finished the task, so we will never retry its lock.
-			for (const id of contenders.keys()) {
-				if (!snapshot.tasks.some(task => task.id === id && task.status === "pending")) contenders.delete(id);
-			}
-			observe(snapshot);
-		}
+		if (commits.count === before) observe(snapshot);
 		return snapshot;
 	}
 

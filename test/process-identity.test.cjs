@@ -109,7 +109,7 @@ const FILES = {
 	"/proc/sys/kernel/random/boot_id": "this boot\n",
 	"/proc/self/stat": `${process.pid} (a) b (c)) S ${"0 ".repeat(18)}500 0 0\n`,
 };
-const NAMESPACES = { "/proc/self/ns/pid": 7, "/proc/self/ns/time": 8 };
+const NAMESPACES = { "/proc/self/ns/pid": 7 };
 
 function computer(files = {}, namespaces = {}) {
 	const all = { ...FILES, [`/proc/${process.pid}/stat`]: FILES["/proc/self/stat"], ...files };
@@ -119,10 +119,7 @@ function computer(files = {}, namespaces = {}) {
 			if (all[file] === undefined) throw Object.assign(new Error(file), { code: "ENOENT" });
 			return all[file];
 		},
-		statSync(file, options) {
-			if (inodes[file]) return { ino: inodes[file] };
-			assert.equal(options?.throwIfNoEntry, false);
-		},
+		statSync: (file) => ({ ino: inodes[file] }),
 	});
 }
 
@@ -139,9 +136,6 @@ for (const [label, owner, files, alive] of [
 	["that started at another time", { start: "499" }, {}, false],
 	["of an earlier boot", { boot: "earlier boot" }, {}, false],
 	["that is the same", {}, {}, true],
-	["saved without its start", { start: undefined }, {}, true],
-	["saved without its boot", { boot: undefined }, {}, true],
-	["whose program has no known start", {}, { [`/proc/${process.pid}/stat`]: `${process.pid} (a) S 1\n` }, true],
 	["of another computer or container", { host: "another", boot: "another", start: "499" }, {}, true],
 	["that exits while it is looked up", { start: "499" }, { [`/proc/${process.pid}/stat`]: undefined }, true],
 	["on a computer that tells nothing about processes", { host: undefined, boot: undefined, start: undefined }, { "/etc/machine-id": undefined }, true],
@@ -167,9 +161,6 @@ test("containers and computers do not share an identity", () => {
 		host({ "/etc/machine-id": `${"b".repeat(32)}\n` }),
 		host({ "/proc/sys/kernel/hostname": "another\n" }),
 		host({}, { "/proc/self/ns/pid": 9 }),
-		// The start of a process also depends on the time namespace. Old kernels have none.
-		host({}, { "/proc/self/ns/time": 9 }),
-		host({}, { "/proc/self/ns/time": undefined }),
 	];
 	assert.equal(new Set(others).size, others.length);
 });

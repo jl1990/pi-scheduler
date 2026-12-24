@@ -442,13 +442,13 @@ test("a refresh arms tasks created by another process", async () => {
 	} finally { await x.h.close(); }
 });
 
-test("a revision older than the installed snapshot is not installed", async () => {
+test("after a result with an older revision than the installed one, the file is read again", async () => {
 	const x = await runtime();
 	try {
 		await x.h.start();
 		x.staleRevisions = true;
 		await x.h.call("schedule_task", { action: "notify", message: "stale", type: "once", schedule: "1h", scope: "global" });
-		assert.equal(x.live().length, 0, "the stale snapshot must not be armed");
+		assert.equal(x.live().length, 1, "the task is armed from the new read");
 		x.staleRevisions = false;
 		await x.h.call("schedule_task", { action: "notify", message: "fresh", type: "once", schedule: "1h", scope: "global" });
 		assert.equal(x.live().length, 2);

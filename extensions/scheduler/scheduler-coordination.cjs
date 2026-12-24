@@ -102,12 +102,9 @@ function createProcessTable(fs = require("node:fs")) {
 			const machine = read("/etc/machine-id");
 			// An image leaves it empty until its first start.
 			if (!/^[0-9a-f]{32}$/.test(machine)) return { pid: process.pid };
-			// PIDs and start times only mean the same in the same namespaces of one
+			// PIDs only mean the same in the same namespace of one
 			// computer. Containers and computers can share the state file.
-			const place = [
-				machine, read("/proc/sys/kernel/hostname"),
-				fs.statSync("/proc/self/ns/pid").ino, fs.statSync("/proc/self/ns/time", { throwIfNoEntry: false })?.ino,
-			];
+			const place = [machine, read("/proc/sys/kernel/hostname"), fs.statSync("/proc/self/ns/pid").ino];
 			const host = createHash("sha256").update(JSON.stringify(place)).digest("hex");
 			return { pid, host, boot: read("/proc/sys/kernel/random/boot_id"), start };
 		} catch {
@@ -121,11 +118,9 @@ function createProcessTable(fs = require("node:fs")) {
 	// over a wake without changing owner.process, which then tells nothing about it.
 	function isPidReused({ pid, instanceId, process: saved }) {
 		if (!processIdentity.host || saved?.host !== processIdentity.host || saved.pid !== pid || saved.instanceId !== instanceId) return false;
-		if (!saved.boot || !saved.start) return false;
 		if (saved.boot !== processIdentity.boot) return true;
 		try {
-			const { start } = readStat(pid);
-			return Boolean(start) && start !== saved.start;
+			return readStat(pid).start !== saved.start;
 		} catch {
 			// It has just exited, or is hidden from this user.
 			return false;

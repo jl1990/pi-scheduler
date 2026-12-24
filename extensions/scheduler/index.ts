@@ -411,16 +411,6 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		);
 	}
 
-	// A write that returns an older revision than the installed one is a late
-	// result, or tasks.json was deleted or restored. A new read tells which.
-	async function adoptReplacedState(): Promise<void> {
-		const installedBeforeRead = installed;
-		const snapshot = await store.read();
-		if (!coordination.wasReplaced(snapshot, installedBeforeRead, installed)) return;
-		installSnapshot(snapshot);
-		rescheduleAll();
-	}
-
 	async function transactTasks<T>(mutator: (current: ScheduledTask[], wakes: PendingWake[]) => T | Promise<T>): Promise<T> {
 		const transaction = await store.transact(mutator);
 		if (transaction.revision >= installed.revision) {
@@ -430,8 +420,10 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			installSnapshot(transaction);
 			if (includesOtherWrites) rescheduleAll();
 		} else {
-			// The write itself succeeded. If this fails, the refresh loop repeats and reports it.
-			await coordination.runInBackground(adoptReplacedState);
+			// This is a late result, or tasks.json was deleted or restored. A new read
+			// tells which. The write itself succeeded. If the read fails, the refresh
+			// loop repeats and reports it.
+			await coordination.runInBackground(loadTasks);
 		}
 		return transaction.result;
 	}
@@ -2131,7 +2123,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			});
 			if (params.action === "remove") forgetTask(task.id);
 			const finished = params.action === "update" && ["fired", "failed", "cancelled"].includes(task.status)
-				? `. The task is finished (${task.status}) and will not run; ${core.stepsToEnable(task)} to run it again.`
+				? `. The task is finished (${task.status}) and will not run; pass enabled: true to run it again.`
 				: "";
 			const silentPrompt = params.action === "update" && task.wakeOn === "never"
 				&& (params.followUpPrompt || params.successPrompt || params.failurePrompt)

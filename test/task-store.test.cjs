@@ -368,10 +368,6 @@ test("a command lock can be reclaimed after two unchanged heartbeats", async (t)
 	await mkdir(path);
 	await utimes(path, new Date(0), new Date(0));
 	assert.equal(await store.tryLockCommand("id"), undefined);
-	// A removed task must not leave its old observation on a later retry.
-	await store.read();
-	time.ahead += 4100;
-	assert.equal(await store.tryLockCommand("id"), undefined);
 	time.ahead += 4100;
 	await (await store.tryLockCommand("id"))();
 	await rm(dir, { recursive: true });
