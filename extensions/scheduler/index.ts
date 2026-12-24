@@ -27,6 +27,16 @@ const STATE_REFRESH_INTERVAL_MS = 5_000;
 // The widget shows second-level countdowns, so re-render it as time passes.
 const WIDGET_TICK_INTERVAL_MS = 1_000;
 const SHUTDOWN_SAVE_TIMEOUT_MS = 1_000;
+// Longest time Pi may take to turn the user's prompt into a turn before wakes go first.
+const PROMPT_HOLD_MS = 30_000;
+// Pi sends the prompt of its command line some time after all extensions started.
+const STARTUP_PROMPT_HOLD_MS = 3_000;
+// Longest time that a launch goes on after /reload, in case Pi never ends it.
+const RELOADED_LAUNCH_MS = 5 * 60_000;
+// A competing command owns the task. Skip the store write and retry on refresh.
+const COMMAND_BUSY = Symbol("command busy");
+// More than the time between two refreshes, which check the waiting tasks.
+const CLAIM_BEFORE_DEADLINE_MS = 3 * STATE_REFRESH_INTERVAL_MS;
 const DEFAULT_SHELL_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_STORED_OUTPUT_CHARS = 12_000;
 const MAX_PROMPT_OUTPUT_CHARS = 18_000;
@@ -42,6 +52,7 @@ type PendingWake = {
 	sessionFile?: string;
 	pid: number;
 	instanceId?: string;
+	process?: Record<string, any>;
 	action: "shell" | "prompt" | "message";
 	content: string;
 	details?: Record<string, any>;
@@ -64,6 +75,21 @@ function truncateMiddle(value: string, maxChars: number): string {
 	return `${value.slice(0, head)}\n\n[... truncated ${value.length - maxChars} characters ...]\n\n${value.slice(-tail)}`;
 }
 
+// Command output is shown in the terminal and sent to the agent, so drop what a
+// terminal would act on and keep the text. pi-tui's stripTerminalSequences does
+// not fit: it knows few CSI endings and skips text until it finds one. A string
+// sequence (OSC, DCS, ...) that does not end on its line only loses its introducer.
+// Its body stops at the next introducer, or a long run of them takes quadratic time.
+function plainText(value: unknown): string {
+	return String(value ?? "")
+		.replace(/(?:\x1b[\]P_^X]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x90\x98\x9c-\x9f\n]*(?:\x07|\x1b\\|\x9c)/g, "")
+		.replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, "")
+		.replace(/\x1b[ -/]*[0-~]/g, "")
+		// A progress bar rewrites its line with a carriage return; do not join the steps.
+		.replace(/\r+\n?/g, "\n")
+		.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+}
+
 function currentSessionFile(ctx: ExtensionContext): string | undefined {
 	return ctx.sessionManager.getSessionFile() ?? undefined;
 }
@@ -72,16 +98,22 @@ function taskBelongsToSession(task: ScheduledTask, ctx: ExtensionContext): boole
 	return core.taskMatchesScope(task, { cwd: ctx.cwd, sessionFile: currentSessionFile(ctx) });
 }
 
+// Print and JSON mode answer the prompts of one command line and exit. A turn
+// started by the scheduler would make Pi reject the next prompt, or be cut off
+// by the exit, so these modes never wake the agent.
+function isSingleShot(ctx: ExtensionContext): boolean {
+	return ctx.mode === "print" || ctx.mode === "json";
+}
+
+// Shared tasks are left for a session that can deliver their follow-up.
+function taskRunsHere(task: ScheduledTask, ctx: ExtensionContext): boolean {
+	return taskBelongsToSession(task, ctx) && (task.scope === "session" || !isSingleShot(ctx));
+}
+
 function isRunOwnerActive(owner: Record<string, any> | undefined): boolean {
-	const pid = Number(owner?.pid);
-	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-	if (pid === process.pid) return true;
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error: any) {
-		return error?.code === "EPERM";
-	}
+	// A matching PID alone does not identify a scheduler after a restart.
+	if (owner?.pid === process.pid) return coordination.liveAttempts.has(owner.attemptId);
+	return coordination.isProcessAlive(owner);
 }
 
 function scheduledPromptHeader(task: ScheduledTask): string {
@@ -180,13 +212,13 @@ function renderShellWakeMessage(
 	// Only called for messages whose details mark them as shell wakes.
 	const details = message.details as Record<string, any>;
 	const badge = theme.fg("accent", theme.bold("scheduled"));
-	const content = typeof message.content === "string" ? message.content : String(message.content ?? "");
+	const content = plainText(message.content);
 
 	if (options?.expanded) {
 		return new Text(`${badge} ${content}`, 0, 0);
 	}
 
-	const label = details.label || details.taskId || "shell";
+	const label = plainText(details.label || details.taskId || "shell");
 	const failed = Boolean(details.killed) || details.code !== 0;
 	const statusText = shellResultStatus(details);
 	const status = failed ? theme.fg("error", statusText) : theme.fg("muted", statusText);
@@ -197,19 +229,19 @@ function renderShellWakeMessage(
 
 	if (details.stderrPreview) {
 		const stderrLabel = theme.fg(failed ? "error" : "warning", "stderr:");
-		const indented = String(details.stderrPreview).split("\n").map((line) => `  ${line}`).join("\n");
+		const indented = plainText(details.stderrPreview).split("\n").map((line) => `  ${line}`).join("\n");
 		lines.push(`${stderrLabel}\n${indented}`);
 	}
 
 	if (details.instruction) {
-		lines.push(String(details.instruction));
+		lines.push(plainText(details.instruction));
 	}
 
 	return new Text(lines.join("\n"), 0, 0);
 }
 
 function shellFinishedText(taskId: string, result: Record<string, any>, task: ScheduledTask): string {
-	return `🖥️ Scheduled command ${taskId} finished with exit code ${result.code}: ${task.command}`;
+	return `🖥️ Scheduled command ${taskId} finished with exit code ${result.code}: ${core.taskSummary(task)}`;
 }
 
 function taskLabel(task: ScheduledTask): string {
@@ -223,38 +255,48 @@ function cancellationMessage(task: ScheduledTask): string {
 
 export default function schedulerExtension(pi: ExtensionAPI) {
 	const instanceId = randomUUID();
+	const wakeOwner = { pid: process.pid, instanceId, process: { ...coordination.processIdentity, instanceId } };
 	let tasks: ScheduledTask[] = [];
 	let handles = new Map<string, TimerHandle>();
 	let expiryHandles = new Map<string, NodeJS.Timeout>();
 	let activeCtx: ExtensionContext | undefined;
 	let sessionGeneration = 0;
-	let stateRevision = -1;
+	// The state in memory: which revision and contents of tasks.json it comes from.
+	let installed: { revision: number; identity?: string } = { revision: -1 };
 	let widgetEnabled = true;
 	let widgetCollapsed = false;
 	let renderedWidget: string | undefined;
 	let widgetTick: ReturnType<typeof setInterval> | undefined;
 	let rescheduleAfterRefresh = false;
+	// Tasks whose command lock failed, so that each refresh does not report it again.
+	const lockFailures = new Map<string, string>();
+	let announcedCatchUp = "";
 	const firing = new Set<string>();
-	const runningShells = new Map<string, { taskId: string; controller: AbortController }>();
-	const abandonedAttempts = new Set<string>();
 	const heldWakes: PendingWake[] = [];
-	// Wakes sent to Pi whose run is not saved yet, and whether their turn started.
-	const unsavedWakes = new Map<string, boolean>();
-	// Saved wakes whose turn started, until the state file says so too.
-	const startedWakes = new Set<string>();
-	let startedWakesSave: Promise<void> | undefined;
-	let startedWakesFailureShown = false;
+	const { unsavedWakes, startedWakes, unsavedOutcomes }: {
+		unsavedWakes: Map<string, boolean>;
+		startedWakes: Set<string>;
+		unsavedOutcomes: Map<string, { taskId: string; disposition: string; wakeError?: string }>;
+	} = coordination.sentWakes(STATE_FILE);
+	let sentWakesSave: Promise<void> | undefined;
+	let sentWakesFailureShown = false;
 	let wakeDrainTimer: ReturnType<typeof setTimeout> | undefined;
 	let drainingHeldWakes = false;
 	let drainRequestedWhileDraining = false;
 	let deferredInterruptedWake = false;
 	let lastHeldWakeDispatchedAt: number | undefined;
-	const store = createTaskStore({ stateFile: STATE_FILE, sanitize: core.sanitizeTasks });
+	// Limits for missed cron runs, and how many of them this session may still start.
+	let catchUp = { windowHours: 0, maxFire: 0, remaining: 0, running: false, waiting: new Set<string>() };
+	// Runs from the user's input until its turn starts.
+	let promptHoldTimer: ReturnType<typeof setTimeout> | undefined;
+	const waitingTasks: (() => void)[] = [];
+	let sessionManager: ExtensionContext["sessionManager"] | undefined;
+	// Set when a shutdown leaves unsent wakes for the next instance to recover.
+	let keepUnsentWakes = false;
+	// A /reload ended this instance before Pi started it.
+	let endedUnstarted = false;
+	const store = createTaskStore({ stateFile: STATE_FILE, sanitize: core.sanitizeTasks, prepare: restoreClaims, observe: followAttempts });
 	const widgetStore = createWidgetStore({ stateFile: STATE_FILE });
-
-	function isOwnerActive(owner: Record<string, any> | undefined): boolean {
-		return !(owner?.pid === process.pid && abandonedAttempts.has(owner?.attemptId)) && isRunOwnerActive(owner);
-	}
 
 	function isSessionActive(ctx: ExtensionContext, generation = sessionGeneration): boolean {
 		return lifecycle.isSessionContextActive(activeCtx, ctx, sessionGeneration, generation);
@@ -265,27 +307,92 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			|| task.enabled === false || task.status === "cancelled";
 	}
 
-	function installSnapshot(nextTasks: ScheduledTask[], revision: number): void {
+	function installSnapshot({ tasks: nextTasks, revision, identity }: { tasks: ScheduledTask[]; revision: number; identity: string }): void {
 		tasks = nextTasks;
-		stateRevision = revision;
-		for (const [attemptId, { taskId, controller }] of runningShells) {
-			if (shellAttemptStopped(tasks.find((task) => task.id === taskId), attemptId)) controller.abort();
+		installed = { revision, identity };
+	}
+
+	// Stops the commands of this process that the state no longer lets run. The
+	// store calls it with every state it sees, in order.
+	function followAttempts({ tasks: current, revision }: { tasks: ScheduledTask[]; revision: number }): void {
+		for (const [attemptId, attempt] of coordination.liveAttempts) {
+			if (attempt.stateFile !== STATE_FILE || attempt.finished) continue;
+			const task = current.find((candidate) => candidate.id === attempt.taskId);
+			if (task?.runOwner?.attemptId === attemptId) {
+				attempt.listedAt = revision;
+				if (shellAttemptStopped(task, attemptId)) attempt.controller.abort();
+				continue;
+			}
+			// Not listed since an earlier revision: the task was removed, or another
+			// process ended the attempt, which leaves it in the history, or turned off a
+			// restored task. Otherwise the state is from before the claim, or was
+			// restored from a backup, and the command is left to finish.
+			// One that still waits to claim its task checks that itself.
+			const ended = task
+				? task.history?.some((run) => run.attemptId === attemptId)
+					|| (attempt.claim && (task.status === "cancelled" || (task.status === "pending" && !task.enabled)))
+				: revision > (attempt.listedAt ?? Infinity);
+			if (ended) attempt.controller.abort();
+			else attempt.listedAt = undefined;
+		}
+	}
+
+	// The commands of this process that a restored state lists as pending again,
+	// with their tasks. Not if it wants another command, or not to run it, and not
+	// if the command was stopped.
+	function lostClaims(current: ScheduledTask[]): { task: ScheduledTask; claim: ScheduledTask }[] {
+		return [...coordination.liveAttempts.values()].flatMap(({ stateFile, claim, controller }) => {
+			const task = stateFile === STATE_FILE && claim && !controller.signal.aborted && current.find((candidate) => candidate.id === claim.id);
+			// A peer may have expired the pending backup while this command
+			// was running. Its original deadline only prevents new starts.
+			const expiredDuringRun = task?.status === "expired" && task.expiresAt === claim.expiresAt
+				&& Date.parse(task.expiredAt) >= Date.parse(claim.startedAt);
+			return task && ((task.status === "pending" && task.enabled) || expiredDuringRun) && !task.runOwner
+				&& ["action", "command", "cwd"].every((key) => task[key] === claim[key])
+				&& !task.history?.some((run) => run.attemptId === claim.runAttemptId) ? [{ task, claim }] : [];
+		});
+	}
+
+	// So that no other process runs them too, and their results are recorded. The
+	// store calls it at the start of every transaction.
+	function restoreClaims(current: ScheduledTask[]): void {
+		for (const { task, claim } of lostClaims(current)) {
+			if (task.status === "expired") {
+				task.enabled = true;
+				delete task.expiredAt;
+			}
+			for (const key of ["status", "lastStatus", "startedAt", "runAttemptId", "executionRevision"]) task[key] = claim[key];
+			// A copy, so that a change that cannot be saved does not reach the claim.
+			task.runOwner = { ...claim.runOwner };
 		}
 	}
 
 	async function loadTasks(): Promise<boolean> {
+		const installedBeforeRead = installed;
 		const snapshot = await store.read();
 		return coordination.reconcileSnapshot(
 			snapshot,
-			stateRevision,
+			installed.revision,
 			installSnapshot,
 			() => rescheduleAll(),
+			coordination.wasReplaced(snapshot, installedBeforeRead, installed),
 		);
 	}
 
 	async function transactTasks<T>(mutator: (current: ScheduledTask[], wakes: PendingWake[]) => T | Promise<T>): Promise<T> {
 		const transaction = await store.transact(mutator);
-		if (transaction.revision >= stateRevision) installSnapshot(transaction.tasks, transaction.revision);
+		if (transaction.revision >= installed.revision) {
+			// Callers rearm for their own change. This is for what others wrote before
+			// it, which no refresh would notice any more.
+			const includesOtherWrites = installed.revision >= 0 && transaction.previousIdentity !== installed.identity;
+			installSnapshot(transaction);
+			if (includesOtherWrites) rescheduleAll();
+		} else {
+			// This is a late result, or tasks.json was deleted or restored. A new read
+			// tells which. The write itself succeeded. If the read fails, the refresh
+			// loop repeats and reports it.
+			await coordination.runInBackground(loadTasks);
+		}
 		return transaction.result;
 	}
 
@@ -314,6 +421,76 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		wakeDrainTimer = undefined;
 	}
 
+	// The context of an instance that Pi has replaced throws.
+	function isReplaced(ctx: ExtensionContext): boolean {
+		try {
+			return !ctx.sessionManager;
+		} catch {
+			return true;
+		}
+	}
+
+	// Pi can call the handlers of an instance that it has replaced, or not started
+	// yet, so this keeps the session. One replaced before that belongs to none.
+	function sessionOf(ctx: ExtensionContext): ExtensionContext["sessionManager"] {
+		return sessionManager ??= isReplaced(ctx) ? {} as ExtensionContext["sessionManager"] : ctx.sessionManager;
+	}
+
+	function isHeldForPrompt(session: ExtensionContext["sessionManager"]): boolean {
+		return (coordination.promptHolds.get(session) ?? 0) > performance.now();
+	}
+
+	// Pi is starting its extensions, for as long as they take, and may have a
+	// prompt from its command line to send afterwards.
+	function isLaunching(session: ExtensionContext["sessionManager"]): boolean {
+		return (coordination.launches.get(session) ?? 0) > performance.now();
+	}
+
+	function holdWakesForPrompt(ctx: ExtensionContext, limitMs: number): void {
+		const session = sessionOf(ctx);
+		const generation = sessionGeneration;
+		coordination.promptHolds.set(session, performance.now() + limitMs);
+		clearTimeout(promptHoldTimer);
+		// Otherwise the instance that starts next sets the timer.
+		if (!activeCtx) return;
+		promptHoldTimer = setTimeout(() => {
+			releasePromptHold(ctx);
+			scheduleWakeDrain(ctx, generation);
+		}, limitMs);
+		promptHoldTimer?.unref?.();
+	}
+
+	function releasePromptHold(ctx: ExtensionContext): void {
+		clearTimeout(promptHoldTimer);
+		coordination.promptHolds.delete(sessionOf(ctx));
+		recheckWaitingTasks();
+	}
+
+	function isTurnBlocked(ctx: ExtensionContext): boolean {
+		return isSingleShot(ctx) || isLaunching(ctx.sessionManager) || isHeldForPrompt(ctx.sessionManager);
+	}
+
+	function recheckWaitingTasks(): void {
+		for (const recheck of waitingTasks.splice(0)) recheck();
+	}
+
+	// A task that only starts a turn is not claimed until the turn can start. If
+	// the session ends first, the task is still pending for the next one. Without
+	// a later chance to run, it is claimed when due and its wake waits instead.
+	function mustWait(task: ScheduledTask | undefined, ctx: ExtensionContext): boolean {
+		if (!task || !isTurnBlocked(ctx)) return false;
+		if (task.action !== "prompt" && !(task.action === "message" && task.triggerTurn !== false)) return false;
+		if (task.expiresAt && Date.parse(task.expiresAt) - Date.now() < CLAIM_BEFORE_DEADLINE_MS) return false;
+		if (task.type !== "cron") return true;
+		// NaN once another Pi has run it.
+		const missedAt = Number(core.latestMissedCronRun(task, new Date()));
+		return catchUp.maxFire > 0 && missedAt + catchUp.windowHours * 3_600_000 - Date.now() >= CLAIM_BEFORE_DEADLINE_MS;
+	}
+
+	function nextRecheck(): Promise<void> {
+		return new Promise((resolve) => { waitingTasks.push(resolve); });
+	}
+
 	function clearTimers(): void {
 		for (const id of new Set([...handles.keys(), ...expiryHandles.keys()])) clearHandle(id);
 	}
@@ -338,8 +515,18 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		expiryHandles.set(task.id, timer);
 	}
 
+	// The tasks of commands that this process runs and the state does not list,
+	// such as after a restore. One can see and stop them, but not change them.
+	// Copies, so that a stop that cannot be saved does not reach the claim.
+	function unlistedTasks(current: ScheduledTask[], ctx: ExtensionContext): ScheduledTask[] {
+		return [...coordination.liveAttempts.values()]
+			.filter(({ stateFile, claim, controller }) => stateFile === STATE_FILE && claim && !controller.signal.aborted
+				&& taskBelongsToSession(claim, ctx) && !current.some((task) => task.id === claim.id))
+			.map(({ claim }) => ({ ...claim, runOwner: { ...claim.runOwner } }));
+	}
+
 	function visibleTasks(ctx: ExtensionContext): ScheduledTask[] {
-		return tasks.filter((task) => taskBelongsToSession(task, ctx));
+		return tasks.filter((task) => taskBelongsToSession(task, ctx)).concat(unlistedTasks(tasks, ctx));
 	}
 
 	type WidgetView = { expanded: string[]; collapsed: string };
@@ -385,7 +572,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 
 	// Callers check ctx.hasUI first (the widget tick is only started with a UI).
 	function updateWidget(ctx: ExtensionContext, onlyIfChanged = false): void {
-		const pending = widgetEnabled ? core.pendingTasks(visibleTasks(ctx)) : [];
+		const pending = widgetEnabled ? core.withDisplayedNextRun(core.pendingTasks(visibleTasks(ctx))) : [];
 		if (pending.length === 0) {
 			setWidgetView(ctx, undefined, onlyIfChanged);
 			return;
@@ -438,7 +625,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	// Callers check that the session is still active.
 	function scheduleTaskHandle(task: ScheduledTask, ctx: ExtensionContext, generation = sessionGeneration): void {
 		if (task.enabled === false || task.status !== "pending" || task.runOwner?.stopRequested === true) return;
-		if (!taskBelongsToSession(task, ctx)) return;
+		if (!taskRunsHere(task, ctx)) return;
 		clearHandle(task.id);
 
 		if (task.type === "cron") {
@@ -495,10 +682,13 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	async function refreshFromStore(generation = sessionGeneration): Promise<void> {
 		const ctx = activeCtx;
 		if (!ctx || !isSessionActive(ctx, generation)) return;
+		// The limit of a launch has no timer.
+		recheckWaitingTasks();
 		await coordination.refreshSchedulerState({
 			store,
-			currentRevision: () => stateRevision,
-			isOwnerActive,
+			installed: () => installed,
+			isOwnerActive: isRunOwnerActive,
+			mustSave: (current: ScheduledTask[]) => lostClaims(current).length > 0,
 			recoverWakes: (wakes: PendingWake[]) => recoverWakes(wakes, ctx, generation),
 			recoverInterrupted: (current: ScheduledTask[], now: Date, options: any) => {
 				core.expireOverdueTasks(current, now);
@@ -509,20 +699,21 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			reconcile: () => rescheduleAll(generation),
 		});
 		await deliverInterruptedNotices(ctx, generation);
-		void saveStartedWakes(ctx);
-		if ((heldWakes.length > 0 || deferredInterruptedWake) && isSessionActive(ctx, generation) && ctx.isIdle()
+		void saveSentWakes(ctx);
+		if ((heldWakes.length > 0 || deferredInterruptedWake) && isSessionActive(ctx, generation) && canStartTurn(ctx)
 			&& (lastHeldWakeDispatchedAt === undefined || Date.now() - lastHeldWakeDispatchedAt >= STATE_REFRESH_INTERVAL_MS)) {
 			lastHeldWakeDispatchedAt = undefined;
 			scheduleWakeDrain(ctx, generation);
 		}
 		// Retry detached work only after a successful refresh, even when the
 		// revision is unchanged. Never spin on a past-due task and a broken store.
-		if (rescheduleAfterRefresh && isSessionActive(ctx, generation)) rescheduleAll(generation);
-		for (const attemptId of abandonedAttempts) {
-			// Recovery clears running tasks that lost their owner before this loop runs.
-			/* node:coverage ignore next */
-			if (!tasks.some((task) => core.hasUnfinishedAttempt(task) && task.runOwner?.attemptId === attemptId)) abandonedAttempts.delete(attemptId);
-		}
+		if (!isSessionActive(ctx, generation)) return;
+		if (rescheduleAfterRefresh) rescheduleAll(generation);
+		else rearmOverdueTasks(ctx, generation);
+		// Not awaited: a refresh must not wait for the commands it starts. A tick
+		// that is only just due is left to its own timer.
+		void runInBackground(() => catchUpOverdueCronTasks(ctx, generation, STATE_REFRESH_INTERVAL_MS),
+			ctx, generation, "Failed to catch up missed cron tasks");
 	}
 
 	const refreshLoop = coordination.createRefreshLoop({
@@ -539,29 +730,96 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		refreshLoop.start(generation);
 	}
 
-	async function catchUpOverdueCronTasks(
-		ctx: ExtensionContext,
-		generation: number,
-		options: { windowHours: number; maxFire: number },
-	): Promise<void> {
-		const overdue = core.selectCatchUpCronTasks(visibleTasks(ctx), new Date(), options);
+	// A restored state file can list a task as pending while this scheduler, or an
+	// earlier one in this process, still runs it.
+	function isFiring(taskId: string): boolean {
+		return firing.has(taskId) || [...coordination.liveAttempts.values()]
+			.some((attempt) => attempt.stateFile === STATE_FILE && attempt.taskId === taskId && attempt.claim);
+	}
+
+	// Timers do not count the time a machine sleeps or a change of its clock, so
+	// the refresh also looks for tasks that are overdue or past their deadline.
+	function rearmOverdueTasks(ctx: ExtensionContext, generation: number): void {
+		// The timer of one ends all of them.
+		const expired = tasks.find((task) => task.status === "pending" && !core.canClaimTask(task, new Date()) && taskBelongsToSession(task, ctx));
+		if (expired) {
+			clearHandle(expired.id);
+			scheduleExpiry(expired, ctx, generation);
+		}
+		for (const task of core.dueTasks(tasks, new Date())) {
+			if (task.type === "cron" || task.runOwner || isFiring(task.id) || !taskRunsHere(task, ctx)) continue;
+			scheduleTaskHandle(task, ctx, generation);
+			scheduleExpiry(task, ctx, generation);
+		}
+	}
+
+	// At session start, and on each refresh: rearming a cron only looks ahead, so an
+	// occurrence can get lost while Pi runs. The claim keeps one from running twice.
+	async function catchUpOverdueCronTasks(ctx: ExtensionContext, generation: number, minOverdueMs = 0): Promise<void> {
+		const limits = catchUp;
+		if (limits.running || !limits.remaining) return;
+		const now = new Date();
+		const candidates = tasks.filter((task) => taskRunsHere(task, ctx) && !isFiring(task.id)
+			// The turn of a single-shot session never comes.
+			&& !(isSingleShot(ctx) && mustWait(task, ctx))
+			// Cron tasks always have nextRun; dueAt covers state from older releases.
+			/* node:coverage ignore next */
+			&& Date.parse(task.nextRun ?? task.dueAt) <= now.getTime() - minOverdueMs);
+		// Select once against the original window and budget. A slow command
+		// can outlast the window while the prompt ahead of it waits for Pi.
+		const eligible = core.selectCatchUpCronTasks(candidates, now, { windowHours: limits.windowHours, maxFire: candidates.length });
+		// A prompt that already waits keeps its slot when a busy command is free again.
+		eligible.sort((a: any, b: any) => Number(limits.waiting.has(b.task.id)) - Number(limits.waiting.has(a.task.id)));
+		const selected = eligible.slice(0, limits.remaining);
+		// Reservations decide which tasks fit. Run those tasks newest first.
+		selected.sort((a: any, b: any) => b.missedAt.getTime() - a.missedAt.getTime());
+		let next = selected.length;
+		const waiting = [];
+		const overdue = [];
+		for (const entry of selected) {
+			if (mustWait(entry.task, ctx)) waiting.push(entry);
+			else overdue.push(entry);
+		}
+		limits.waiting = new Set(waiting.map(({ task }: any) => task.id));
 		if (overdue.length === 0 || !isSessionActive(ctx, generation)) return;
 
-		if (ctx.hasUI) {
+		// One that finds its command still running is selected again on each refresh.
+		const announced = overdue.map(({ task, missedAt }: any) => `${task.id} ${missedAt.toISOString()}`).join();
+		if (ctx.hasUI && announced !== announcedCatchUp) {
 			ctx.ui.notify(
-				`Catching up ${overdue.length} missed cron task(s) (window ${options.windowHours}h, limit ${options.maxFire})`,
+				`Catching up ${overdue.length} missed cron task(s) (window ${limits.windowHours}h, limit ${limits.maxFire})`,
 				"info",
 			);
 		}
+		announcedCatchUp = announced;
 
-		for (const { task, missedAt } of overdue) {
-			if (!isSessionActive(ctx, generation)) return;
-			await fireTask(task.id, ctx, generation, {
-				// Cron tasks always have nextRun; dueAt covers state from older releases.
-				/* node:coverage ignore next */
-				expectedNextRun: task.nextRun ?? task.dueAt,
-				occurrence: missedAt.toISOString(),
-			});
+		limits.running = true;
+		try {
+			// Recheck deferred prompts after the commands, even when the hold
+			// began partway through this batch. Never block the next refresh.
+			for (const batch of [overdue, waiting]) {
+				for (const entry of batch) {
+					if (!isSessionActive(ctx, generation)) return;
+					const { task, missedAt } = entry;
+					if (mustWait(task, ctx)) {
+						limits.waiting.add(task.id);
+						if (batch === overdue) waiting.push(entry);
+						continue;
+					}
+					const claimed = await fireTask(task.id, ctx, generation, {
+						// Cron tasks always have nextRun; dueAt covers state from older releases.
+						/* node:coverage ignore next */
+						expectedNextRun: task.nextRun ?? task.dueAt,
+						occurrence: missedAt.toISOString(),
+					});
+					// A lock or a competing claim leaves this slot free. Try each
+					// remaining candidate at most once, preserving reserved prompts.
+					if (claimed === true) limits.remaining--;
+					else if (next < eligible.length) batch.push(eligible[next++]);
+				}
+			}
+		} finally {
+			limits.running = false;
 		}
 	}
 
@@ -619,52 +877,75 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		}
 		// Not awaited, so the turn does not wait for the store lock.
 		startedWakes.add(attemptId);
-		void saveStartedWakes(ctx);
+		void saveSentWakes(ctx);
 	}
 
-	// A start that cannot be saved stays in startedWakes, and the refresh loop
-	// and shutdown try again. Callers share one attempt, because each can wait
-	// for the store lock until it gives up. As with interrupted notices, leave
-	// snapshot reconciliation to refreshFromStore.
-	function saveStartedWakes(ctx: ExtensionContext): Promise<void> {
-		if (startedWakes.size === 0) return Promise.resolve();
-		startedWakesSave ??= runInBackground(async () => {
+	function saveWakeOutcome(current: ScheduledTask[], wakes: PendingWake[], attemptId: string): void {
+		const outcome = unsavedOutcomes.get(attemptId);
+		// Another transaction saved it while this one waited for the lock.
+		if (!outcome) return;
+		if (outcome.disposition === "dispatching") outcome.disposition = takeSentWakeDisposition(attemptId);
+		removeWake(wakes, attemptId);
+		const task = current.find((candidate) => candidate.id === outcome.taskId);
+		for (const run of [task?.result, ...(task?.history ?? [])]) {
+			if (run?.attemptId !== attemptId) continue;
+			run.wakeDisposition = outcome.disposition;
+			if (outcome.wakeError) run.wakeError = outcome.wakeError;
+		}
+	}
+
+	// What cannot be saved stays in startedWakes and unsavedOutcomes, and the
+	// refresh loop and shutdown try again. Callers share one attempt, because each
+	// can wait for the store lock until it gives up. As with interrupted notices,
+	// leave snapshot reconciliation to refreshFromStore.
+	function saveSentWakes(ctx: ExtensionContext): Promise<void> {
+		if (startedWakes.size === 0 && unsavedOutcomes.size === 0) return Promise.resolve();
+		sentWakesSave ??= runInBackground(async () => {
 			try {
-				while (startedWakes.size > 0) {
-					const attemptIds = [...startedWakes];
-					await store.transact((current: ScheduledTask[]) => {
+				while (startedWakes.size > 0 || unsavedOutcomes.size > 0) {
+					const started = [...startedWakes];
+					const outcomes = [...unsavedOutcomes.keys()];
+					await store.transact((current: ScheduledTask[], wakes: PendingWake[]) => {
+						for (const attemptId of outcomes) saveWakeOutcome(current, wakes, attemptId);
 						for (const task of current) {
 							for (const run of [task.result, ...(task.history ?? [])]) {
-								if (attemptIds.includes(run?.attemptId) && run.wakeDisposition === "dispatching") run.wakeDisposition = "delivered";
+								if (started.includes(run?.attemptId) && run.wakeDisposition === "dispatching") run.wakeDisposition = "delivered";
 							}
 						}
 					});
-					for (const attemptId of attemptIds) startedWakes.delete(attemptId);
+					for (const attemptId of started) startedWakes.delete(attemptId);
+					for (const attemptId of outcomes) unsavedOutcomes.delete(attemptId);
 				}
-				startedWakesFailureShown = false;
+				sentWakesFailureShown = false;
 			} catch (error) {
-				if (startedWakesFailureShown) return;
-				startedWakesFailureShown = true;
+				if (sentWakesFailureShown) return;
+				sentWakesFailureShown = true;
 				throw error;
 			} finally {
-				startedWakesSave = undefined;
+				sentWakesSave = undefined;
 			}
 		}, ctx, sessionGeneration, "Failed to record scheduled wake delivery");
-		return startedWakesSave;
+		return sentWakesSave;
 	}
 
 	// Pi waits for shutdown handlers, so a locked store must not hold up quitting.
-	async function saveStartedWakesBeforeShutdown(ctx: ExtensionContext): Promise<void> {
+	async function waitBeforeShutdown(...saves: Promise<void>[]): Promise<void> {
 		let deadline: ReturnType<typeof setTimeout> | undefined;
 		await Promise.race([
-			saveStartedWakes(ctx),
+			Promise.all(saves),
 			new Promise((resolve) => { deadline = setTimeout(resolve, SHUTDOWN_SAVE_TIMEOUT_MS); }),
 		]);
 		clearTimeout(deadline);
 	}
 
+	// Pi looks idle while it prepares the user's prompt, but a turn started then
+	// makes it reject the user's text.
+	function canStartTurn(ctx: ExtensionContext): boolean {
+		return ctx.isIdle() && !isTurnBlocked(ctx);
+	}
+
 	function canDeliverWakeNow(ctx: ExtensionContext, duringDrain = false): boolean {
-		return ctx.isIdle() && heldWakes.length === 0 && (duringDrain || (!drainingHeldWakes && !wakeDrainTimer));
+		return canStartTurn(ctx) && heldWakes.length === 0 && (duringDrain || (!drainingHeldWakes && !wakeDrainTimer));
 	}
 
 	async function persistWakeDisposition(
@@ -673,20 +954,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		wakeDisposition: string,
 		wakeError?: string,
 	): Promise<void> {
-		await transactTasks((current, wakes) => {
-			if (wakeDisposition === "dispatching") wakeDisposition = takeSentWakeDisposition(attemptId);
-			removeWake(wakes, attemptId);
-			const persisted = current.find((candidate) => candidate.id === taskId);
-			const historyEntry = persisted?.history?.find((entry: any) => entry.attemptId === attemptId);
-			if (historyEntry) {
-				historyEntry.wakeDisposition = wakeDisposition;
-				if (wakeError) historyEntry.wakeError = wakeError;
-			}
-			if (persisted?.result?.attemptId === attemptId) {
-				persisted.result.wakeDisposition = wakeDisposition;
-				if (wakeError) persisted.result.wakeError = wakeError;
-			}
-		});
+		unsavedOutcomes.set(attemptId, { taskId, disposition: wakeDisposition, wakeError });
+		await transactTasks((current, wakes) => saveWakeOutcome(current, wakes, attemptId));
+		unsavedOutcomes.delete(attemptId);
 	}
 
 	function discardWakes(current: ScheduledTask[], wakes: PendingWake[], dropped: PendingWake[], disposition: "session-suppressed" | "expired" = "session-suppressed"): void {
@@ -704,14 +974,15 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	function orphaned(wake: PendingWake): boolean {
 		// A matching PID alone does not identify a scheduler after a restart.
 		if (wake.pid === process.pid) return !coordination.liveWakeOwners.has(wake.instanceId);
-		return !isRunOwnerActive(wake);
+		return !coordination.isProcessAlive(wake);
 	}
 
 	function expirable(wake: PendingWake, now = Date.now()): boolean {
-		// A live PID in another process proves nothing: the OS may have given a
-		// dead owner's PID to an unrelated program. Only schedulers in this
-		// process are known to be alive. A scheduler elsewhere that still holds
-		// the wake in memory delivers it anyway and records the real outcome.
+		// A live PID in another process proves nothing: isProcessAlive cannot always
+		// tell that the OS gave a dead owner's PID to an unrelated program. Only
+		// schedulers in this process are known to be alive. A scheduler elsewhere
+		// that still holds the wake in memory delivers it anyway and records the
+		// real outcome.
 		const heldHere = wake.pid === process.pid && coordination.liveWakeOwners.has(wake.instanceId);
 		return Date.parse(wake.createdAt) < now - PENDING_WAKE_TTL_MS && !heldHere;
 	}
@@ -723,10 +994,14 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 
 	async function recoverWakes(snapshot: PendingWake[], ctx: ExtensionContext, generation: number): Promise<void> {
 		const sessionFile = currentSessionFile(ctx);
-		const available = (wake: PendingWake) => wake.sessionFile === sessionFile && orphaned(wake);
+		const available = (wake: PendingWake) => !isSingleShot(ctx) && wake.sessionFile === sessionFile && orphaned(wake)
+			&& !unsavedOutcomes.has(wake.attemptId);
 		// The periodic refresh also expires old wakes nobody here can recover,
-		// such as one whose PID the OS gave to another program.
+		// such as one of a session that is not opened again.
 		if (!snapshot.some(wake => available(wake) || expirable(wake))) return;
+		// A restore can put a wake we already hold back under an old owner.
+		// Reclaim it on disk, but do not queue it again, even if it drains during the write.
+		const queued = new Set(heldWakes.map(wake => wake.attemptId));
 		// Recheck under the shared lock. Only the winning process queues these
 		// records, and another process may take over if it exits before ack.
 		const { result: claimed } = await store.transact((current: ScheduledTask[], wakes: PendingWake[]) => {
@@ -734,22 +1009,26 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			expireOldWakes(current, wakes);
 			const owned = wakes.filter(available);
 			for (const wake of owned) {
-				wake.pid = process.pid;
-				wake.instanceId = instanceId;
+				Object.assign(wake, wakeOwner);
 			}
 			return owned;
 		});
 		if (!claimed.length) return;
 		if (!isSessionActive(ctx, generation)) {
-			await transactTasks((current, wakes) => discardWakes(current, wakes, claimed));
+			// Otherwise the next instance recovers them, as this one is gone.
+			if (!keepUnsentWakes) await transactTasks((current, wakes) => discardWakes(current, wakes, claimed));
 			return;
 		}
-		for (const wake of claimed) enqueueHeldWake(wake, ctx, generation);
+		for (const wake of claimed) {
+			if (queued.has(wake.attemptId)) continue;
+			// 0.11.1 saved command output with its control codes.
+			enqueueHeldWake(wake.action === "shell" ? { ...wake, content: plainText(wake.content) } : wake, ctx, generation);
+		}
 	}
 
 	function enqueueHeldWake(wake: PendingWake, ctx: ExtensionContext, generation: number): void {
 		heldWakes.push(wake);
-		if (ctx.isIdle() && !drainingHeldWakes) scheduleWakeDrain(ctx, generation);
+		if (canStartTurn(ctx) && !drainingHeldWakes) scheduleWakeDrain(ctx, generation);
 	}
 
 	function scheduleWakeDrain(ctx: ExtensionContext, generation = sessionGeneration): void {
@@ -775,12 +1054,12 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	}
 
 	async function drainHeldWakes(ctx: ExtensionContext, generation: number): Promise<void> {
-		if (drainingHeldWakes || !isSessionActive(ctx, generation) || !ctx.isIdle()) return;
+		if (drainingHeldWakes || !isSessionActive(ctx, generation) || !canStartTurn(ctx)) return;
 		drainingHeldWakes = true;
 		drainRequestedWhileDraining = false;
 		let delivered = false;
 		try {
-			while (heldWakes.length > 0 && isSessionActive(ctx, generation) && ctx.isIdle()) {
+			while (heldWakes.length > 0 && isSessionActive(ctx, generation) && canStartTurn(ctx)) {
 				// Session changes empty the queue, so every held wake is from this generation.
 				const next = heldWakes.shift()!;
 				let disposition = "dispatching";
@@ -803,19 +1082,24 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				// wait for the new turn to settle instead of entering Pi's queue.
 				if (delivered) break;
 			}
-			if (!delivered && deferredInterruptedWake && isSessionActive(ctx, generation) && ctx.isIdle()) {
-				await deliverInterruptedNotices(ctx, generation, true);
+			if (!delivered && deferredInterruptedWake && isSessionActive(ctx, generation) && canStartTurn(ctx)) {
+				await deliverInterruptedNotices(ctx, generation, () => canDeliverWakeNow(ctx, true));
 			}
 		} finally {
 			drainingHeldWakes = false;
-			if (drainRequestedWhileDraining) {
+			// A wake held in the meantime kept an interrupted notice from being sent.
+			if (drainRequestedWhileDraining || (!delivered && heldWakes.length > 0)) {
 				drainRequestedWhileDraining = false;
 				scheduleWakeDrain(ctx, generation);
 			}
 		}
 	}
 
-	async function deliverInterruptedNotices(ctx: ExtensionContext, generation: number, duringDrain = false): Promise<void> {
+	async function deliverInterruptedNotices(
+		ctx: ExtensionContext,
+		generation: number,
+		mayWake = () => canDeliverWakeNow(ctx),
+	): Promise<void> {
 		// Callers check the session first; the store await is where it can end (covered below).
 		/* node:coverage ignore next */
 		if (!isSessionActive(ctx, generation)) return;
@@ -852,7 +1136,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 					const instruction = core.shouldWakeForInterruptedShell(task)
 						? core.selectShellFollowUpPrompt(task, { ok: false })
 						: undefined;
-					if (instruction && (claimedWake || !canDeliverWakeNow(ctx, duringDrain))) {
+					if (instruction && (claimedWake || !mayWake())) {
 						// Leave waking notices pending on disk while busy so abort cannot
 						// drop them into the editor and they still survive a restart.
 						hasDeferredWake = true;
@@ -872,7 +1156,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		const outcomes = claimed.map(({ task, attemptId, instruction }) => {
 			// Nothing is sent if the session ended or became busy between the claim
 			// and here; leave it available for when its owner is idle.
-			if (!isSessionActive(ctx, generation) || currentSessionFile(ctx) !== sessionFile || (instruction && !ctx.isIdle())) {
+			if (!isSessionActive(ctx, generation) || currentSessionFile(ctx) !== sessionFile || (instruction && !canStartTurn(ctx))) {
 				if (instruction) deferredInterruptedWake = true;
 				return { id: task.id, attemptId, disposition: "pending" };
 			}
@@ -928,7 +1212,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		task: ScheduledTask,
 		ctx: ExtensionContext,
 		attemptId: string,
-		signal?: AbortSignal,
+		signal: AbortSignal,
 	): Promise<Record<string, any>> {
 		if (task.action === "notify") {
 			const message = task.message ?? "Scheduled reminder";
@@ -962,7 +1246,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		if (task.action !== "shell") throw new Error(`Unsupported scheduled action: ${task.action}`);
 		const cwd = task.cwd || ctx.cwd;
 		const timeout = task.timeoutMs ?? DEFAULT_SHELL_TIMEOUT_MS;
-		if (ctx.hasUI && !core.isShellTaskQuiet(task)) ctx.ui.notify(`Running scheduled command: ${task.command}`, "info");
+		if (ctx.hasUI && !core.isShellTaskQuiet(task)) ctx.ui.notify(`Running scheduled command: ${core.taskSummary(task)}`, "info");
 
 		// fireTask checks the signal right before calling this, with no await in between.
 		const result = await pi.exec("bash", ["-lc", task.command], { cwd, timeout, signal });
@@ -980,8 +1264,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			code: result.code,
 			killed: result.killed,
 			wakeOnChangeFingerprint,
-			stdout: truncateMiddle(result.stdout ?? "", MAX_STORED_OUTPUT_CHARS),
-			stderr: truncateMiddle(result.stderr ?? "", MAX_STORED_OUTPUT_CHARS),
+			stdout: truncateMiddle(plainText(result.stdout), MAX_STORED_OUTPUT_CHARS),
+			stderr: truncateMiddle(plainText(result.stderr), MAX_STORED_OUTPUT_CHARS),
 			// New and normalized shell tasks always have wakeOn; covers hand-edited state.
 			/* node:coverage ignore next */
 			wakeReason: task.wakeOn ?? "never",
@@ -991,28 +1275,35 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		return shellResult;
 	}
 
+	// Tells whether this scheduler ran the task.
 	async function fireTask(
 		taskId: string,
 		ctx: ExtensionContext,
 		generation = sessionGeneration,
 		claimOptions?: { expectedNextRun?: string; occurrence?: string },
-	): Promise<void> {
-		if (!isSessionActive(ctx, generation) || firing.has(taskId)) return;
+	): Promise<boolean | typeof COMMAND_BUSY> {
+		if (!isSessionActive(ctx, generation) || isFiring(taskId)) return false;
 
 		firing.add(taskId);
 		const attemptId = randomUUID();
+		// Listed before the claim is visible to others. listedAt is the last revision
+		// that was seen to list the attempt, and claim the claimed task until its
+		// outcome is saved.
+		const attempt = { stateFile: STATE_FILE, taskId, controller: new AbortController(), listedAt: undefined, claim: undefined, finished: false };
+		coordination.liveAttempts.set(attemptId, attempt);
 		let task: ScheduledTask | undefined;
 		let fallbackCwd: string | undefined;
 		let rescheduleImmediately = true;
+		let releaseCommand: (() => Promise<void>) | undefined;
 		try {
 			// Completion can outlive this context. Capture values before any await.
 			fallbackCwd = ctx.cwd;
 			// Claim under the shared state lock. Other Pi processes may have armed the
 			// same cwd/global task, but only one can transition it to running.
-			task = await transactTasks((current) => {
+			const claim = () => transactTasks(async (current) => {
 				const candidate = current.find((item) => item.id === taskId);
 				if (!candidate || candidate.enabled === false || candidate.status !== "pending" || candidate.runOwner?.stopRequested === true) return undefined;
-				if (!taskBelongsToSession(candidate, ctx)) return undefined;
+				if (!taskRunsHere(candidate, ctx)) return undefined;
 				// Pending tasks always have nextRun; dueAt and the empty string cover older state.
 				/* node:coverage ignore next */
 				const persistedNextRun = candidate.nextRun ?? candidate.dueAt;
@@ -1020,8 +1311,18 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				/* node:coverage ignore next */
 				const dueAt = Date.parse(claimOptions?.occurrence ?? persistedNextRun ?? "");
 				if (!Number.isFinite(dueAt) || dueAt > Date.now()) return undefined;
-				const claimedAt = new Date();
+				// Lock acquisition can outlast the deadline. Check again at the
+				// actual claim and release before any retry against restored state.
+				let claimedAt = new Date();
+				if (candidate.action === "shell" && core.canClaimTask(candidate, claimedAt)) {
+					releaseCommand = await store.tryLockCommand(taskId);
+					lockFailures.delete(taskId);
+					if (!releaseCommand) throw COMMAND_BUSY;
+					claimedAt = new Date();
+				}
 				if (!core.canClaimTask(candidate, claimedAt)) {
+					await releaseCommand?.();
+					releaseCommand = undefined;
 					core.expireOverdueTasks([candidate], claimedAt);
 					return undefined;
 				}
@@ -1030,16 +1331,45 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 					candidate.dueAt = claimOptions.occurrence;
 				}
 				core.markScheduledTaskRunning(current, candidate.id, claimedAt, {
-					runOwner: { pid: process.pid, attemptId, sessionFile: currentSessionFile(ctx) },
+					runOwner: { pid: process.pid, process: coordination.processIdentity, attemptId, sessionFile: currentSessionFile(ctx) },
 				});
 				return { ...candidate, runOwner: { ...candidate.runOwner } };
 			});
-			if (!task) return;
+			let busy: boolean;
+			do {
+				while (isSessionActive(ctx, generation) && mustWait(tasks.find((item) => item.id === taskId), ctx)) await nextRecheck();
+				if (!isSessionActive(ctx, generation)) return false;
+				busy = false;
+				try {
+					task = await claim();
+				} catch (error: any) {
+					if (error?.commandLock) {
+						// Leave the command pending. Cron can use the slot for another task.
+						rescheduleImmediately = false;
+						rescheduleAfterRefresh = true;
+						if (lockFailures.get(taskId) !== error.message) {
+							lockFailures.set(taskId, error.message);
+							await runInBackground(() => { throw error; }, ctx, generation, `Scheduled task ${taskId} has not started`);
+						}
+						return claimOptions ? COMMAND_BUSY : false;
+					}
+					if (error !== COMMAND_BUSY) throw error;
+					busy = true;
+					// The next refresh catches up a missed cron run again. Any other
+					// task waits here, because a cron timer only looks ahead.
+					if (claimOptions) return COMMAND_BUSY;
+					if (!isSessionActive(ctx, generation)) return false;
+					await nextRecheck();
+				}
+			} while (busy);
+			if (!task) return false;
+			attempt.claim = task;
 
 			if (!isSessionActive(ctx, generation)) {
 				await transactTasks((current) => {
 					const persisted = current.find((candidate) => candidate.id === taskId);
 					if (persisted?.runOwner?.attemptId !== attemptId) return;
+					attempt.claim = undefined;
 					if (task?.action === "shell" && shellAttemptStopped(persisted, attemptId)) {
 						core.markScheduledTaskCompleted(current, persisted.id, new Date(), { wakeDisposition: "not-requested" });
 						return;
@@ -1050,20 +1380,19 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 					delete persisted.runOwner;
 					delete persisted.startedAt;
 				});
-				return;
+				return false;
 			}
 
-			const controller = task.action === "shell" ? new AbortController() : undefined;
-			if (controller) {
-				runningShells.set(attemptId, { taskId, controller });
-				if (shellAttemptStopped(tasks.find((candidate) => candidate.id === taskId), attemptId)) controller.abort();
-			}
+			const { signal } = attempt.controller;
+			// Do not even start it when the latest state does not list the attempt.
+			// The installed tasks can be from before the claim.
+			if (attempt.listedAt === undefined) attempt.controller.abort();
 			let result: Record<string, any>;
 			try {
 				updateStatus(ctx);
-				result = controller?.signal.aborted ? { ok: false } : await executeTask(task, ctx, attemptId, controller?.signal);
+				result = task.action === "shell" && signal.aborted ? { ok: false } : await executeTask(task, ctx, attemptId, signal);
 			} finally {
-				runningShells.delete(attemptId);
+				attempt.finished = true;
 			}
 			result.attemptId = attemptId;
 			let publishShellResult = false;
@@ -1076,7 +1405,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				const persisted = current.find((candidate) => candidate.id === taskId);
 				if (persisted?.runOwner?.attemptId !== attemptId) return;
 				const owner = {
-					taskId, attemptId, sessionFile: persisted.runOwner.sessionFile, pid: process.pid, instanceId,
+					taskId, attemptId, sessionFile: persisted.runOwner.sessionFile, ...wakeOwner,
 					createdAt: new Date().toISOString(),
 				};
 				// The current configuration wins over the snapshot that launched the
@@ -1087,11 +1416,12 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				if (task?.action === "shell" && !result.superseded
 					&& !shellAttemptStopped(persisted, attemptId) && persisted.status === "running") {
 					publishShellResult = isSessionActive(ctx, generation);
+					const wakeAllowed = publishShellResult || (keepUnsentWakes && Boolean(owner.sessionFile));
 					quietShellResult = core.isShellTaskQuiet(persisted);
 					// Read before markScheduledTaskCompleted appends this run to the history.
 					if (quietShellResult) outcomeNotice = core.quietShellOutcomeNotice(persisted, result);
 					result.wakeReason = persisted.wakeOn ?? "never";
-					result.wakeDisposition = publishShellResult ? "suppressed" : "session-suppressed";
+					result.wakeDisposition = wakeAllowed ? "suppressed" : "session-suppressed";
 					if (!publishShellResult) result.outputSuppressed = true;
 					if (persisted.wakeOn !== "change") {
 						wakeRequested = core.shouldWakeForShellResult(persisted, result);
@@ -1101,7 +1431,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 						persisted.lastResultFingerprint = result.wakeOnChangeFingerprint;
 						persisted.wakeOnChangeKey = `${task.command ?? ""}\0${task.cwd ?? fallbackCwd}`;
 					}
-					if (wakeRequested && publishShellResult) {
+					if (wakeRequested && wakeAllowed) {
 						const instruction = core.selectShellFollowUpPrompt(persisted, result);
 						result.wakeDisposition = "no-followup";
 						if (instruction) {
@@ -1117,7 +1447,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				} else if ((task?.action === "prompt" || task?.action === "message") && result.wakeDisposition === "pending") {
 					if (result.superseded || persisted.status !== "running") {
 						result.wakeDisposition = "suppressed";
-					} else if (!isSessionActive(ctx, generation)) {
+					} else if (!isSessionActive(ctx, generation) && !(keepUnsentWakes && owner.sessionFile)) {
 						result.wakeDisposition = "session-suppressed";
 					} else {
 						const snapshot = { ...persisted };
@@ -1133,16 +1463,17 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				if (wake?.sessionFile) wakes.push(wake);
 				core.markScheduledTaskCompleted(current, persisted.id, new Date(), result, { ok: result.ok !== false });
 			});
+			attempt.claim = undefined;
 			// Publish only after completion and the replayable payload commit together.
 			let wakeSent = false;
 			if (wake) {
 				if (!isSessionActive(ctx, generation)) {
-					await persistWakeDisposition(taskId, attemptId, "session-suppressed");
-					return;
+					if (!(keepUnsentWakes && wake.sessionFile)) await persistWakeDisposition(taskId, attemptId, "session-suppressed");
+					return true;
 				}
 				if (wake.action !== "shell" || !canDeliverWakeNow(ctx)) {
 					enqueueHeldWake(wake, ctx, generation);
-					return;
+					return true;
 				}
 				try {
 					sendWake(attemptId, wake.content, wake.details);
@@ -1177,6 +1508,11 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				core.markScheduledTaskFailed(current, persisted.id, new Date(), error, { superseded });
 				if (publishFailure) failedTask = { ...persisted };
 			});
+			if (!task) {
+				// The claim would only fail again at once, so report it and wait for a refresh.
+				await runInBackground(() => { throw error; }, ctx, generation, `Scheduled task ${taskId} failed`);
+				return false;
+			}
 			rescheduleImmediately = true;
 			if (failedTask && isSessionActive(ctx, generation)) {
 				const message = `Scheduled task ${taskId} failed: ${error?.message ?? String(error)}`;
@@ -1184,12 +1520,14 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				recordMessage(`⚠️ ${message}`, { task: failedTask, error: error?.message ?? String(error) });
 			}
 		} finally {
+			await releaseCommand?.();
 			firing.delete(taskId);
-			// The PID is alive but this attempt is no longer executing. Let normal
-			// interrupted-run recovery clear it once storage becomes available.
-			if (!rescheduleImmediately) abandonedAttempts.add(attemptId);
+			// If the outcome could not be saved, normal interrupted-run recovery
+			// clears the attempt once storage becomes available.
+			coordination.liveAttempts.delete(attemptId);
 			if (activeCtx && rescheduleImmediately) rescheduleAll(sessionGeneration);
 		}
+		return Boolean(task);
 	}
 
 	async function createAndSchedule(input: Record<string, any>, ctx: ExtensionContext): Promise<ScheduledTask> {
@@ -1205,6 +1543,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 					schedule: input.schedule ?? input.when ?? input.whenText,
 					cwd: input.cwd ?? ctx.cwd,
 					scope,
+					...(scope === "cwd" && { scopeCwd: ctx.cwd }),
 					sessionFile,
 				},
 				new Date(),
@@ -1242,29 +1581,63 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	async function mutateVisibleTask(
 		ctx: ExtensionContext,
 		id: string,
-		mutator: (visible: ScheduledTask[]) => ScheduledTask,
+		mutator: (visible: ScheduledTask[], unlisted: ScheduledTask[], current: ScheduledTask[]) => ScheduledTask,
 	): Promise<ScheduledTask> {
 		const task = await transactTasks((current) => {
 			const visible = current.filter((candidate) => taskBelongsToSession(candidate, ctx));
-			return mutator(visible);
+			return mutator(visible, unlistedTasks(current, ctx), current);
 		});
+		// The state does not tell this process to stop a command that it does not list.
+		if (task.runOwner?.stopRequested) coordination.liveAttempts.get(task.runOwner.attemptId)?.controller.abort();
 		rescheduleAll();
 		return task;
+	}
+
+	function removeVisibleTask(visible: ScheduledTask[], unlisted: ScheduledTask[], current: ScheduledTask[], id: string): ScheduledTask {
+		const removed = core.removeScheduledTask([...visible, ...unlisted], id);
+		return unlisted.includes(removed) ? core.cancelScheduledTask(unlisted, removed.id) : core.removeScheduledTask(current, removed.id);
+	}
+
+	// A command that this process still runs can belong to an earlier state of the task.
+	function forgetTask(id: string): void {
+		clearHandle(id);
+		for (const { stateFile, claim, controller } of coordination.liveAttempts.values()) {
+			if (stateFile === STATE_FILE && claim?.id === id) controller.abort();
+		}
 	}
 
 	pi.registerMessageRenderer("scheduled-task", (message, options, theme) => {
 		if (message.details?.kind === "shell-wake") {
 			return renderShellWakeMessage(message, options, theme);
 		}
-		let text = `${theme.fg("accent", theme.bold("scheduled"))} ${message.content}`;
+		let text = `${theme.fg("accent", theme.bold("scheduled"))} ${plainText(message.content)}`;
 		// These only link the message to its run.
 		const details = JSON.stringify(message.details ?? {}, (key, value) =>
-			["attemptId", "runAttemptId", "runOwner"].includes(key) ? undefined : value, 2);
+			["attemptId", "runAttemptId", "runOwner"].includes(key) ? undefined
+				: typeof value === "string" ? plainText(value) : value, 2);
 		if (options.expanded && details !== "{}") text += `\n${theme.fg("dim", details)}`;
 		return new Text(text, 0, 0);
 	});
 
-	pi.on("agent_start", () => {
+	// Pi emits this after the session_start handlers of all extensions.
+	pi.on("resources_discover", (event, ctx) => {
+		if (event.reason === "reload") return;
+		const session = sessionOf(ctx);
+		if (isLaunching(session) && !isHeldForPrompt(session)) holdWakesForPrompt(ctx, STARTUP_PROMPT_HOLD_MS);
+		coordination.launches.set(session, 0);
+	});
+
+	pi.on("input", (event, ctx) => {
+		// Input for a running turn is queued into it and starts no turn of its own.
+		if (!isReplaced(ctx) && !ctx.isIdle()) return;
+		// Another extension can send a message before Pi sends its first prompt.
+		if (event.source !== "extension") coordination.launches.set(sessionOf(ctx), 0);
+		// Another extension can handle the input without a turn, so do not wait forever.
+		holdWakesForPrompt(ctx, PROMPT_HOLD_MS);
+	});
+
+	pi.on("agent_start", (_event, ctx) => {
+		releasePromptHold(ctx);
 		lastHeldWakeDispatchedAt = undefined;
 	});
 
@@ -1282,14 +1655,23 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	}
 
 	pi.on("session_start", async (event, ctx) => {
+		// Pi goes on with its launch, and the context may not throw yet.
+		if (endedUnstarted || isReplaced(ctx)) return;
 		coordination.liveWakeOwners.add(instanceId);
 		activeCtx = ctx;
+		sessionManager = ctx.sessionManager;
 		const generation = ++sessionGeneration;
 		clearWakeDrainTimer();
+		if (event?.reason === "startup") coordination.launches.set(ctx.sessionManager, Infinity);
+		const holdMs = (coordination.promptHolds.get(ctx.sessionManager) ?? 0) - performance.now();
+		if (holdMs > 0 && ctx.isIdle()) holdWakesForPrompt(ctx, holdMs);
+		else releasePromptHold(ctx);
 		const droppedHeldWakes = heldWakes.splice(0);
 		drainRequestedWhileDraining = false;
 		deferredInterruptedWake = false;
 		lastHeldWakeDispatchedAt = undefined;
+		const catchUpOptions = core.parseCatchUpOptions(process.env);
+		catchUp = { ...catchUpOptions, remaining: catchUpOptions.maxFire, running: false, waiting: new Set() };
 		// Pi launch and /reload resolve the mode from the environment, then
 		// widget.json; a session switch in the same process keeps the live mode.
 		const switching = event?.reason === "new" || event?.reason === "resume" || event?.reason === "fork";
@@ -1301,14 +1683,27 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		widgetEnabled = widgetPreference.enabled;
 		widgetCollapsed = widgetPreference.collapsed;
 		widgetStore.remember(widgetPreference);
-		const { interrupted, pending } = await transactTasks((current, wakes) => {
+		const recovery = transactTasks((current, wakes) => {
 			// Only this instance can have left an unacknowledged wake on a session switch.
 			const leaked = wakes.filter(wake => wake.pid === process.pid && wake.instanceId === instanceId);
 			discardWakes(current, wakes, [...droppedHeldWakes, ...leaked]);
 			expireOldWakes(current, wakes);
 			core.expireOverdueTasks(current, new Date());
-			return { interrupted: core.recoverInterruptedTasks(current, new Date(), { isOwnerActive }), pending: wakes };
+			core.failMissedLastCrons(current.filter((task) => taskRunsHere(task, ctx)), new Date(), catchUpOptions);
+			return { interrupted: core.recoverInterruptedTasks(current, new Date(), { isOwnerActive: isRunOwnerActive }), pending: wakes };
 		});
+		try {
+			await recovery;
+		} catch (error) {
+			// The refresh loop recovers and arms the tasks once the store works again.
+			if (isSessionActive(ctx, generation)) {
+				rescheduleAfterRefresh = true;
+				startWidgetTick(ctx, generation);
+				startStateRefresh(generation);
+			}
+			throw error;
+		}
+		const { interrupted, pending } = await recovery;
 		if (!isSessionActive(ctx, generation)) return;
 
 		// The refresh loop retries recovery, so a store failure must not stop startup.
@@ -1324,35 +1719,42 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		rescheduleAll(generation);
 		startWidgetTick(ctx, generation);
 		startStateRefresh(generation);
-		await runInBackground(() => deliverInterruptedNotices(ctx, generation), ctx, generation, "Failed to deliver interrupted task notice");
-		const catchUpOptions = core.parseCatchUpOptions(process.env);
-		runInBackground(() => catchUpOverdueCronTasks(ctx, generation, catchUpOptions), ctx, generation, "Failed to catch up missed cron tasks");
+		// A turn cannot start inside this handler. Follow-ups wait for the drain,
+		// like recovered wakes.
+		await runInBackground(() => deliverInterruptedNotices(ctx, generation, () => false), ctx, generation, "Failed to deliver interrupted task notice");
+		scheduleWakeDrain(ctx, generation);
+		runInBackground(() => catchUpOverdueCronTasks(ctx, generation), ctx, generation, "Failed to catch up missed cron tasks");
 	});
 
-	pi.on("session_shutdown", async (_event, ctx) => {
+	pi.on("session_shutdown", async (event, ctx) => {
+		if (sessionGeneration === 0) endedUnstarted = true;
 		const generation = ++sessionGeneration;
-		const droppedHeldWakes = heldWakes.splice(0);
+		// /reload keeps the session, so its next instance delivers what this one
+		// could not. A single-shot session leaves that to the next one to open it.
+		// Only the wakes of a session file are saved to be recovered.
+		keepUnsentWakes = event?.reason === "reload" || isSingleShot(ctx);
+		const droppedHeldWakes = heldWakes.splice(0).filter((wake) => !(keepUnsentWakes && wake.sessionFile));
 		drainRequestedWhileDraining = false;
 		deferredInterruptedWake = false;
 		lastHeldWakeDispatchedAt = undefined;
 		clearTimers();
 		clearWakeDrainTimer();
+		if (event?.reason === "reload") clearTimeout(promptHoldTimer);
+		else releasePromptHold(ctx);
+		const session = sessionOf(ctx);
+		if (isLaunching(session) || (endedUnstarted && !coordination.launches.has(session))) coordination.launches.set(session, performance.now() + RELOADED_LAUNCH_MS);
+		recheckWaitingTasks();
 		stopWidgetTick();
 		refreshLoop.stop();
 		if (ctx.hasUI) {
 			ctx.ui.setWidget("scheduler", undefined);
 		}
 		activeCtx = undefined;
-		if (droppedHeldWakes.length > 0) {
-			try {
-				await transactTasks((current, wakes) => {
-					discardWakes(current, wakes, droppedHeldWakes);
-				});
-			} catch (error: any) {
-				console.error(`Failed to mark held scheduled wakes suppressed on shutdown: ${error?.message ?? String(error)}`);
-			}
-		}
-		await saveStartedWakesBeforeShutdown(ctx);
+		const suppressed = droppedHeldWakes.length === 0 ? Promise.resolve() : coordination.runInBackground(
+			() => transactTasks((current, wakes) => discardWakes(current, wakes, droppedHeldWakes)),
+			(error: any) => console.error(`Failed to mark held scheduled wakes suppressed on shutdown: ${error?.message ?? String(error)}`),
+		);
+		await waitBeforeShutdown(suppressed, saveSentWakes(ctx));
 		// Last, so the teardown above stays synchronous: a reload starts a new
 		// store with its own queue, and it must read the last click.
 		await widgetStore.flush();
@@ -1419,7 +1821,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				return;
 			}
 			try {
-				const task = await mutateVisibleTask(ctx, id, (visible) => core.cancelScheduledTask(visible, id, new Date()));
+				const task = await mutateVisibleTask(ctx, id, (visible, unlisted) => core.cancelScheduledTask([...visible, ...unlisted], id, new Date()));
 				const message = cancellationMessage(task);
 				ctx.ui.notify(message, "info");
 				recordMessage(message, { task });
@@ -1458,13 +1860,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		handler: async (args, ctx) => {
 			const id = args.trim();
 			try {
-				const removed = await transactTasks((current) => {
-					const visible = current.filter((task) => taskBelongsToSession(task, ctx));
-					const visibleRemoved = core.removeScheduledTask(visible, id);
-					return core.removeScheduledTask(current, visibleRemoved.id);
-				});
-				clearHandle(removed.id);
-				rescheduleAll();
+				const removed = await mutateVisibleTask(ctx, id, (...lists) => removeVisibleTask(...lists, id));
+				forgetTask(removed.id);
 				ctx.ui.notify(`Removed scheduled task ${removed.id}`, "info");
 			} catch (error: any) {
 				ctx.ui.notify(error?.message ?? String(error), "error");
@@ -1581,9 +1978,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				0,
 			);
 		},
-		renderResult(result, _options, theme) {
+		renderResult(result, _options, theme, context) {
 			const text = result.content?.[0];
-			return new Text(theme.fg("success", "✓ ") + (text?.type === "text" ? text.text : "Scheduled"), 0, 0);
+			return new Text((context?.isError ? theme.fg("error", "✗ ") : theme.fg("success", "✓ ")) + (text?.type === "text" ? text.text : "Scheduled"), 0, 0);
 		},
 	});
 
@@ -1595,7 +1992,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		parameters: Type.Object({
 			includeAll: Type.Optional(Type.Boolean({ description: "Include disabled, fired, cancelled, and failed tasks. Default false." })),
 			includeHistory: Type.Optional(Type.Boolean({ description: "Include compact per-run history. Default false." })),
-			id: Type.Optional(Type.String({ description: "Show history for one task id or prefix." })),
+			id: Type.Optional(Type.String({ description: "List only the task with this id or unique id prefix, even if it is inactive. Its run history needs includeHistory." })),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			await loadTasks();
@@ -1620,7 +2017,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			id: Type.String({ description: "Task id or unique id prefix." }),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const task = await mutateVisibleTask(ctx, params.id, (visible) => core.cancelScheduledTask(visible, params.id, new Date()));
+			const task = await mutateVisibleTask(ctx, params.id, (visible, unlisted) => core.cancelScheduledTask([...visible, ...unlisted], params.id, new Date()));
 			return {
 				content: [{ type: "text", text: cancellationMessage(task) }],
 				details: { task, pending: core.pendingTasks(visibleTasks(ctx)) },
@@ -1664,18 +2061,14 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			}
 
 			if (!params.id) throw new Error("id is required for this management action");
-			const task = await transactTasks((current) => {
-				const visible = current.filter((candidate) => taskBelongsToSession(candidate, ctx));
+			const task = await mutateVisibleTask(ctx, params.id, (visible, unlisted, current) => {
 				if (params.action === "enable") {
 					return core.enableScheduledTask(visible, params.id, new Date());
 				}
 				if (params.action === "disable") {
 					return core.disableScheduledTask(visible, params.id, new Date());
 				}
-				if (params.action === "remove") {
-					const visibleRemoved = core.removeScheduledTask(visible, params.id);
-					return core.removeScheduledTask(current, visibleRemoved.id);
-				}
+				if (params.action === "remove") return removeVisibleTask(visible, unlisted, current, params.id);
 
 				const updates: Record<string, any> = { ...params };
 				delete updates.action;
@@ -1686,12 +2079,19 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				} else if (updates.scope !== undefined) {
 					updates.sessionFile = null;
 				}
+				if (updates.scope === "cwd") updates.scopeCwd = ctx.cwd;
 				return core.updateScheduledTask(visible, params.id, updates, new Date());
 			});
-			if (params.action === "remove") clearHandle(task.id);
-			rescheduleAll();
+			if (params.action === "remove") forgetTask(task.id);
+			const finished = params.action === "update" && ["fired", "failed", "cancelled"].includes(task.status)
+				? `. The task is finished (${task.status}) and will not run; ${core.stepsToEnable(task)} to run it again.`
+				: "";
+			const silentPrompt = params.action === "update" && task.wakeOn === "never"
+				&& (params.followUpPrompt || params.successPrompt || params.failurePrompt)
+				? ". wakeOn is never, so this prompt will not wake the agent; set wakeOn too."
+				: "";
 			return {
-				content: [{ type: "text", text: `${params.action} scheduled task ${task.id}` }],
+				content: [{ type: "text", text: `${params.action} scheduled task ${task.id}${finished}${silentPrompt}` }],
 				details: { task, pending: core.pendingTasks(visibleTasks(ctx)) },
 			};
 		},

@@ -143,7 +143,9 @@ test("multiple held wakes drain in FIFO order, one per settled turn", async () =
 	try {
 		await runtime.start();
 		await runtime.call("schedule_task", { action: "prompt", schedule: "0.02s", prompt: "first wake" });
-		await runtime.call("schedule_task", { action: "prompt", schedule: "0.04s", prompt: "second wake" });
+		// Tasks due almost together can be claimed in any order.
+		await until(async () => (await runtime.tasks())[0].history?.length === 1, "first attempt recorded");
+		await runtime.call("schedule_task", { action: "prompt", schedule: "0.02s", prompt: "second wake" });
 
 		await until(async () => (await runtime.tasks()).every((t) => t.history?.length === 1), "both attempts recorded");
 		await runtime.settle();
@@ -232,6 +234,9 @@ test("failed held wake delivery records failed and continues to the next held wa
 	try {
 		await runtime.start();
 		await runtime.call("schedule_task", { action: "prompt", schedule: "0.02s", prompt: "first fails" });
+		// Queue the first wake before arming the second, even on a busy runner.
+		await until(async () => (await runtime.tasks())[0]?.history?.length === 1, "first recorded");
+		await runtime.settle();
 		await runtime.call("schedule_task", { action: "prompt", schedule: "0.04s", prompt: "second succeeds" });
 		await until(async () => (await runtime.tasks()).every((t) => t.history?.length === 1), "both recorded");
 		await runtime.settle();

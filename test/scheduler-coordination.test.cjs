@@ -41,9 +41,9 @@ test("listing a newly discovered external task also reconciles its timer", async
 	const changed = reconcileSnapshot(
 		await store.read(),
 		revision,
-		(nextTasks, nextRevision) => {
-			tasks = nextTasks;
-			revision = nextRevision;
+		(next) => {
+			tasks = next.tasks;
+			revision = next.revision;
 		},
 		() => armed.push(...core.pendingTasks(tasks).map((task) => task.id)),
 	);
@@ -67,7 +67,7 @@ test("a surviving process refresh recovers a dead owner and re-arms the recurrin
 	});
 
 	const initial = await store.read();
-	let revision = initial.revision;
+	let installed = initial;
 	let tasks = initial.tasks;
 	let intervalCallback;
 	let intervalDelay;
@@ -80,13 +80,13 @@ test("a surviving process refresh recovers a dead owner and re-arms the recurrin
 		run: () =>
 			refreshSchedulerState({
 				store,
-				currentRevision: () => revision,
+				installed: () => installed,
 				isOwnerActive: () => false,
 				recoverInterrupted: core.recoverInterruptedTasks,
 				now: () => new Date(NOW.getTime() + 2_000),
-				install: (nextTasks, nextRevision) => {
-					tasks = nextTasks;
-					revision = nextRevision;
+				install: (next) => {
+					installed = next;
+					tasks = next.tasks;
 				},
 				reconcile: () => armed.push(...core.pendingTasks(tasks).map((task) => task.id)),
 			}),
@@ -103,15 +103,15 @@ test("a surviving process refresh recovers a dead owner and re-arms the recurrin
 	assert.equal(unrefed, true);
 	await intervalCallback();
 
-	assert.equal(revision, initial.revision + 1);
+	assert.equal(installed.revision, initial.revision + 1);
 	assert.equal(tasks[0].status, "pending");
 	assert.equal(tasks[0].runOwner, undefined);
 	assert.deepEqual(armed, ["abandoned-running"]);
 	assert.equal((await store.read()).tasks[0].status, "pending");
 
-	const recoveredRevision = revision;
+	const { revision } = installed;
 	await intervalCallback();
-	assert.equal(revision, recoveredRevision, "ordinary refreshes must not rewrite unchanged state");
+	assert.equal(installed.revision, revision, "ordinary refreshes must not rewrite unchanged state");
 	assert.deepEqual(armed, ["abandoned-running"]);
 
 	loop.stop();

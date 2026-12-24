@@ -10,6 +10,7 @@ const { writeFileSync } = require("node:fs");
 const path = require("node:path");
 const { createRequire } = require("node:module");
 const core = require("../extensions/scheduler/scheduler-core.cjs");
+const { liveAttempts } = require("../extensions/scheduler/scheduler-coordination.cjs");
 const { harness, until } = require("./helpers/runtime-harness.cjs");
 
 const ROOT = path.resolve(__dirname, "..");
@@ -169,11 +170,13 @@ test("a one-shot due far in the future is armed at the maximum delay and re-arme
 	} finally { await x.h.close(); }
 });
 
-test("tasks that cannot run in this session are never armed", async () => {
+test("tasks that cannot run in this session are never armed", async (t) => {
 	const eligible = makeTask({ due: 3_600_000, message: "eligible" });
 	const disabled = makeTask({ due: 3_600_000, enabled: false });
 	const stopping = makeTask({ due: 3_600_000 });
 	stopping.runOwner = { pid: process.pid, attemptId: "stopping", stopRequested: true };
+	liveAttempts.set("stopping", { revision: Infinity });
+	t.after(() => liveAttempts.delete("stopping"));
 	const foreign = makeTask({ due: 3_600_000, scope: "session", sessionFile: "/elsewhere.jsonl" });
 	const garbage = makeTask({ due: 3_600_000 });
 	garbage.nextRun = garbage.dueAt = "not-a-date";
@@ -439,13 +442,13 @@ test("a refresh arms tasks created by another process", async () => {
 	} finally { await x.h.close(); }
 });
 
-test("a revision older than the installed snapshot is not installed", async () => {
+test("after a result with an older revision than the installed one, the file is read again", async () => {
 	const x = await runtime();
 	try {
 		await x.h.start();
 		x.staleRevisions = true;
 		await x.h.call("schedule_task", { action: "notify", message: "stale", type: "once", schedule: "1h", scope: "global" });
-		assert.equal(x.live().length, 0, "the stale snapshot must not be armed");
+		assert.equal(x.live().length, 1, "the task is armed from the new read");
 		x.staleRevisions = false;
 		await x.h.call("schedule_task", { action: "notify", message: "fresh", type: "once", schedule: "1h", scope: "global" });
 		assert.equal(x.live().length, 2);
@@ -901,7 +904,7 @@ test("a refresh from a context Pi has already invalidated is a no-op", async () 
 	} finally { await x.h.close(); }
 });
 
-test("a shell command is not started when the freshest snapshot no longer shows this attempt as owner", async () => {
+test("a shell command is not started when the state no longer lists its attempt", async () => {
 	let ran = 0;
 	const x = await runtime({
 		tasks: [makeTask({ action: "shell", command: "check", due: -1000 })],
@@ -909,12 +912,18 @@ test("a shell command is not started when the freshest snapshot no longer shows 
 	});
 	try {
 		await x.h.start();
-		x.staleRevisions = true;
+		const before = await x.h.tasks();
+		x.hook = {
+			at: x.txCount + 1,
+			// A backup is restored right after the claim, and a refresh reads it.
+			after: async () => {
+				await x.edit((state) => { state.tasks = before; });
+				await x.intervals.findLast((interval) => interval.delay === 5000).callback();
+			},
+		};
 		await x.fire(x.live()[0]);
 		assert.equal(ran, 0);
-		const [task] = await x.h.tasks();
-		assert.equal(task.runOwner, undefined);
-		assert.notEqual(task.status, "running");
+		assert.equal((await x.h.tasks())[0].status, "pending");
 	} finally { await x.h.close(); }
 });
 
@@ -949,12 +958,12 @@ test("a failure from an attempt that lost ownership is not recorded or published
 		x.timers[0].fired = true;
 		x.timers[0].callback();
 		await until(() => started, "command started");
-		await x.edit((state) => { delete state.tasks[0].runOwner; state.tasks[0].status = "pending"; });
+		await x.edit((state) => { state.tasks[0].runOwner.attemptId = "other"; });
 		gate.reject(new Error("late failure"));
 		await x.h.settle();
 		assert.deepEqual(x.scheduled(), []);
 		const [task] = await x.h.tasks();
-		assert.equal(task.status, "pending");
+		assert.equal(task.status, "running");
 		assert.equal(task.lastError, undefined);
 	} finally { await x.h.close(); }
 });

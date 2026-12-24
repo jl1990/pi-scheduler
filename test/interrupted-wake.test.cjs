@@ -5,7 +5,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const core = require("../extensions/scheduler/scheduler-core.cjs");
-const { harness } = require("./helpers/runtime-harness.cjs");
+const { liveAttempts } = require("../extensions/scheduler/scheduler-coordination.cjs");
+const { harness, until } = require("./helpers/runtime-harness.cjs");
 
 const ROOT = path.resolve(__dirname, "..");
 const OWNER = path.join(ROOT, "owner.jsonl");
@@ -54,6 +55,7 @@ for (const scope of ["session", "cwd", "global"]) {
 			const owner = context(h, OWNER);
 			await h.events.session_shutdown({}, other);
 			await h.events.session_start({}, owner);
+			await until(async () => (await h.tasks())[0].history[0].wakeDisposition === "delivered", "sent once the session has started");
 			await h.events.session_shutdown({}, owner);
 			await h.events.session_start({}, owner);
 			assert.equal(h.wakes.length, 1);
@@ -93,7 +95,7 @@ test("nonmatching policies leave one message for the owner without waking the ag
 	} finally { await h.close(); }
 });
 
-test("periodic recovery wakes or notifies the owner but skips ineligible attempts", async () => {
+test("periodic recovery wakes or notifies the owner but skips ineligible attempts", async (t) => {
 	let refresh;
 	const disabled = running();
 	disabled.enabled = false;
@@ -107,7 +109,11 @@ test("periodic recovery wakes or notifies the owner but skips ineligible attempt
 		const task = running({ wakeOn: "always", failurePrompt: undefined });
 		task.expiresAt = new Date(Date.now() - 1000).toISOString();
 		const passive = running({ wakeOn: "never" });
-		const controls = [disabled, running({ type: "interval" }), running({ scope: "global" }, null), cancelled, superseded, running({}, OWNER, process.pid)];
+		// This process's PID alone does not prove that an attempt is alive.
+		const alive = running({}, OWNER, process.pid);
+		liveAttempts.set(alive.id, { revision: Infinity });
+		t.after(() => liveAttempts.delete(alive.id));
+		const controls = [disabled, running({ type: "interval" }), running({ scope: "global" }, null), cancelled, superseded, alive];
 		const state = JSON.parse(await fs.readFile(h.stateFile, "utf8"));
 		await fs.writeFile(h.stateFile, JSON.stringify({ ...state, revision: state.revision + 1, tasks: [task, passive, ...controls] }));
 		await refresh();
@@ -141,6 +147,8 @@ test("two owner runtimes racing on the same store only dispatch one wake", async
 			h.events.session_start({}, context(h, OWNER)),
 			peer.events.session_start({}, context(peer, OWNER)),
 		]);
+		await until(async () => (await h.tasks())[0].history[0].wakeDisposition === "delivered", "one of them sent it");
+		await Promise.all([h.settle(), peer.settle()]);
 		assert.equal(h.wakes.length + peer.wakes.length, 1);
 		assert.equal((await h.tasks())[0].history[0].wakeDisposition, "delivered");
 		assert.equal(h.reruns, 0);
@@ -173,6 +181,7 @@ test("failed wake enqueue is recorded without retrying the delivery or command",
 	const owner = context(h, OWNER);
 	try {
 		await h.events.session_start({}, owner);
+		await until(async () => (await h.tasks())[0].history[0].wakeDisposition === "failed", "send failed");
 		await h.events.session_shutdown({}, owner);
 		await h.events.session_start({}, owner);
 		const [task] = await h.tasks();

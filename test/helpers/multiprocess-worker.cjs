@@ -12,6 +12,19 @@ const source = stripTypeScriptTypes(readFileSync(path.join(root, "extensions/sch
   .replace(/^import .*;$/gm, (line) => ' '.repeat(line.length))
   .replace("export default function schedulerExtension", "function schedulerExtension");
 const localRequire = createRequire(path.join(root, "extensions/scheduler/index.ts"));
+// Only this worker sees these places as read-only, even when tests run as root.
+const readOnly = [
+  process.argv.includes("--read-only-parent") && path.dirname(path.dirname(stateFile)),
+  process.argv.includes("--read-only-tmp") && require("node:os").tmpdir(),
+].filter(Boolean);
+if (readOnly.length) {
+  const lockFs = createRequire(localRequire.resolve("proper-lockfile"))("graceful-fs");
+  const mkdir = lockFs.mkdir;
+  lockFs.mkdir = (file, ...args) => {
+    if (readOnly.includes(path.dirname(file))) return args.at(-1)(Object.assign(new Error("Read-only folder"), { code: "EROFS" }));
+    return mkdir(file, ...args);
+  };
+}
 const events = {}, tools = {}, commands = {};
 const context = { cwd: root, hasUI: false, isIdle: () => true, sessionManager: { getSessionFile: () => sessionFile } };
 
@@ -53,7 +66,7 @@ const pi = {
 const sandbox = {
   require: localRequire,
   process: { ...process, env: { ...process.env, PI_SCHEDULER_STATE_FILE: stateFile } },
-  console, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
+  console, performance, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
   Cron: localRequire("croner").Cron, randomUUID, homedir: () => path.dirname(stateFile), join: path.join,
   StringEnum: (values) => ({ enum: values }), Text: class {},
   truncateToWidth: (text) => text,

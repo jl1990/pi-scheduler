@@ -128,8 +128,8 @@ test("an interrupted follow-up is delivered only once Pi starts its turn", async
 	fs.writeFileSync(runtime.stateFile, JSON.stringify({ version: 1, tasks: [task] }));
 	try {
 		await runtime.start();
+		await until(() => triggered(runtime).length === 1, "sent once the session has started");
 		await runtime.settle();
-		assert.equal(triggered(runtime).length, 1);
 		assert.deepEqual(await dispositions(runtime), { history: ["dispatching"], result: "dispatching" });
 
 		runtime.startTurn(triggered(runtime)[0].message);
@@ -377,7 +377,8 @@ for (const [name, started, failure] of [
 	try {
 		runtime.startsTurns = started ? "synchronously" : false;
 		await runtime.start();
-		assert.equal(triggered(runtime).length, 1);
+		await until(() => triggered(runtime).length === 1, "sent once the session has started");
+		await runtime.settle();
 		store.transact = undefined;
 		assert.deepEqual(await dispositions(runtime), { history: ["dispatching"], result: "dispatching" });
 		if (!started) {
