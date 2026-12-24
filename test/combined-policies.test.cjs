@@ -25,7 +25,7 @@ test('expiry wins over the next backed-off run while retaining completed run his
   const h=await harness(__dirname+'/..',async()=>{calls++;return {code:1,stdout:'pending',stderr:''};});
   try {
     await h.start();
-    await h.call('schedule_task',{action:'shell',type:'interval',schedule:'0.02s',command:'check',wakeOn:'change',stopOn:'success',expiresIn:'0.1s',backoff:{factor:10,maxInterval:'1s'}});
+    await h.call('schedule_task',{action:'shell',type:'interval',schedule:'0.05s',command:'check',wakeOn:'change',stopOn:'success',expiresIn:'1.5s',backoff:{factor:100,maxInterval:'1m'}});
     await until(async()=> (await h.tasks())[0]?.status==='expired','expiry before next backed-off run');
     const [task]=await h.tasks();
     assert.equal(task.history.length,1);

@@ -104,16 +104,7 @@ function createTaskStore(options) {
 	// Can repair the state that a transaction starts from.
 	const prepare = options.prepare ?? (() => {});
 	// Sees each state that is read, and the state before and after each transaction.
-	function observe(snapshot) {
-		// A peer may finish or remove a task before we retry its command lock.
-		if (contenders.size) {
-			const pending = new Set(snapshot.tasks.filter(task => task.status === "pending").map(task => task.id));
-			for (const id of contenders.keys()) {
-				if (!pending.has(id)) contenders.delete(id);
-			}
-		}
-		options.observe?.(snapshot);
-	}
+	const observe = options.observe ?? (() => {});
 
 	async function readUnlocked() {
 		try {
@@ -189,20 +180,20 @@ function createTaskStore(options) {
 		// hold one: a restore can also replace the parent, and a peer can have
 		// another temporary or home directory. Keep the original lock for peers
 		// using older versions or a different mount path.
-		// A peer can reach the same folder through a symlink. Resolve the
-		// directory on each claim, since a restore can replace it.
-		const folder = await realpath(dirname(stateFile));
-		const path = join(folder, basename(stateFile));
-		const key = identityOf(JSON.stringify([basename(folder), basename(path), id]));
-		const fallback = ".pi-scheduler-run-" + identityOf(JSON.stringify([path, id]));
-		// Two of the places can be the same folder, so their names differ. A guard in
-		// the state folder itself would be restored with it.
+		const path = resolve(stateFile);
+		const folder = dirname(path);
+		const nameFor = (place) => ".pi-scheduler-run-" + identityOf(JSON.stringify([place, basename(path), id]));
+		// One name follows links, for a peer that reaches the folder by another path.
+		// The others do not, because a restore can switch a link. Two of the places
+		// can be the same folder, so their names differ. A guard in the state folder
+		// itself would be restored with it.
 		const guards = [
-			resolve(tmpdir(), fallback),
-			join(dirname(folder), ".pi-scheduler-run-" + key),
-			resolve(homedir(), fallback + "-home"),
+			resolve(tmpdir(), nameFor(folder)),
+			resolve(tmpdir(), nameFor(await realpath(folder).catch(() => folder)) + "-real"),
+			join(dirname(folder), nameFor(basename(folder))),
+			resolve(homedir(), nameFor(folder) + "-home"),
 		].filter((file) => !file.startsWith(join(folder, sep)));
-		const inner = path + ".run-" + identityOf(id);
+		const inner = stateFile + ".run-" + identityOf(id);
 		const releases = [];
 		const unlock = async () => {
 			for (const release of releases.reverse()) await release();

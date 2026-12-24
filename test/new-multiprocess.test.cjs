@@ -171,10 +171,11 @@ test("replacing tasks.json cannot start a second copy of a live command or block
 	}
 });
 
-for (const { name, fresh, ownerReadOnly, peerReadOnly, peerTmp, missingTmp, alias } of [
+for (const { name, fresh, ownerReadOnly, peerReadOnly, peerTmp, missingTmp, alias, link } of [
 	{ name: "a running peer", fresh: false },
 	{ name: "a fresh peer", fresh: true },
 	{ name: "a fresh peer using a symlink to the state folder", fresh: true, alias: true },
+	{ name: "a fresh peer after a link to another folder took its place", fresh: true, link: true },
 	{ name: "a fresh peer with another temporary directory", fresh: true, peerTmp: os.tmpdir() },
 	{ name: "a fresh peer that can write to the temporary directory when the owner cannot", fresh: true, ownerReadOnly: ["tmp"] },
 	{ name: "a fresh peer with a read-only parent and no temporary directory", fresh: true, ownerReadOnly: ["parent"], peerReadOnly: ["parent"], missingTmp: true },
@@ -204,7 +205,8 @@ for (const { name, fresh, ownerReadOnly, peerReadOnly, peerTmp, missingTmp, alia
 		await fs.writeFile(path.join(replacement, "tasks.json"), JSON.stringify({ ...backup, updatedAt: new Date().toISOString() }));
 		const folder = path.dirname(h.stateFile);
 		await fs.rename(folder, path.join(h.dir, "previous"));
-		await fs.rename(replacement, folder);
+		if (link) await fs.symlink(replacement, folder, "dir");
+		else await fs.rename(replacement, folder);
 		if (fresh) await peer.call("start");
 		await waitFor(async () => (await h.tasks()).tasks[0].status === "running", "the restored task was claimed");
 		assert.equal((await h.tasks()).tasks[0].runOwner.pid, owner.child.pid, "only the original owner may reclaim the task");

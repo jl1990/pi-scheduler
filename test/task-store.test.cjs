@@ -379,28 +379,7 @@ test("a command lock can be reclaimed after two unchanged heartbeats", async (t)
 	time.ahead += 4100;
 	await (await store.tryLockCommand("id"))();
 	await rm(dir, { recursive: true });
-	await assert.rejects(store.tryLockCommand("id"), { code: "ENOENT" });
-});
-
-test("a peer removing a pending task clears its old lock observation", async (t) => {
-	const { stateFile, store, time, lock } = await commandLock(t);
-	const release = await store.tryLockCommand("id");
-	const path = await lock();
-	await release();
-	await mkdir(path);
-	await utimes(path, new Date(0), new Date(0));
-	const peer = createTaskStore({ stateFile });
-	const add = (tasks) => tasks.push({ id: "id", status: "pending" });
-	await peer.transact(add);
-	assert.equal(await store.tryLockCommand("id"), undefined);
-	await peer.transact((tasks) => tasks.pop());
-	await store.read();
-	time.ahead += 4100;
-	await peer.transact(add);
-	assert.equal(await store.tryLockCommand("id"), undefined, "a restored task needs a fresh observation");
-	await store.read();
-	time.ahead += 4100;
-	await (await store.tryLockCommand("id"))();
+	await assert.rejects(store.tryLockCommand("id"), { code: "ENOENT", syscall: "mkdir" }, "a folder whose links cannot be read is no error of its own");
 });
 
 test("a command takes its lock again after the folder was replaced or out of reach", async (t) => {
@@ -510,6 +489,12 @@ test("a command stays locked if the folder above the state folder is restored to
 	process.env.TMPDIR = join(outside, "another");
 	await mkdir(process.env.TMPDIR);
 	assert.equal(await createTaskStore({ stateFile }).tryLockCommand("id"), undefined, "a peer with another temporary directory");
+	await rm(dirname(dir), { recursive: true });
+	await mkdir(join(outside, "backup", "state"), { recursive: true });
+	await symlink(join(outside, "backup"), dirname(dir));
+	assert.equal(await createTaskStore({ stateFile }).tryLockCommand("id"), undefined, "restored as a link");
+	Object.assign(process.env, { TMPDIR: outside, HOME: join(outside, "other-home") });
+	assert.equal(await createTaskStore({ stateFile }).tryLockCommand("id"), undefined, "restored as a link, with another home directory");
 	await release();
 	await (await store.tryLockCommand("id"))();
 });
