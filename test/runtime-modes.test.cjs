@@ -630,6 +630,33 @@ for (const waiting of [false, true]) test(`a busy cron command leaves its catch-
 	assert.deepEqual(ran, ["next"], "releasing the lock does not grant another slot");
 });
 
+test("another Pi claiming the first cron leaves time to catch up the next one", async (t) => {
+	const shared = await sharedState(t);
+	const hooks = {};
+	let ahead = 0;
+	const h = await shared.open({
+		env: { PI_SCHEDULER_CATCHUP_WINDOW_H: "1", PI_SCHEDULER_CATCHUP_MAX: "1" },
+		sandbox: { Date: clock(() => ahead) }, hooks,
+	});
+	await h.start();
+	const first = missed(30, { message: "first" });
+	await shared.write({ revision: 5, tasks: [first, missed(3593, { message: "next" }), missed(3595, { message: "over limit" })] });
+	hooks.beforeTransact = async () => {
+		hooks.beforeTransact = undefined;
+		await shared.store.transact((tasks) => {
+			core.markScheduledTaskRunning(tasks, first.id);
+			core.markScheduledTaskCompleted(tasks, first.id);
+		});
+	};
+	await h.refresh();
+	await h.settle();
+	ahead = 10_000;
+	await h.refresh();
+	await h.settle();
+	assert.deepEqual(h.shown(), ["🔔 next"]);
+	assert.deepEqual((await shared.read()).tasks.map((task) => task.runCount), [1, 1, 0]);
+});
+
 test("a command lock error leaves the last cron catch-up slot for a notification", async (t) => {
 	const shared = await sharedState(t, { tasks: [
 		missed(30, overdueShell),

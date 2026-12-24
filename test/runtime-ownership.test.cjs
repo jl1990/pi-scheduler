@@ -457,6 +457,20 @@ for (const type of ["once", "interval"]) test(`a refresh claims a restored ${typ
 	assert.equal(first.turns().length, 1);
 });
 
+test("another Pi expiring a restored backup does not discard an already running command", async (t) => {
+	const { shared, run, first, claimed } = await startAndRestore(t, { expiresIn: "1m" });
+	await shared.store.transact((tasks) => core.expireOverdueTasks(tasks, new Date(claimed.expiresAt)));
+	assert.equal((await shared.read()).tasks[0].status, "expired");
+	run.finish();
+	await first.settle();
+	const saved = await shared.read();
+	assert.equal(saved.tasks[0].status, "fired");
+	assert.equal(saved.tasks[0].expiredAt, undefined);
+	assert.equal(saved.tasks[0].runCount, 1);
+	assert.deepEqual(history(saved), [["success", "delivered"]]);
+	assert.equal(first.turns().length, 1);
+});
+
 test("a command that ends before the restore is noticed is recorded in the restored task", async (t) => {
 	const { shared, run, first } = await startAndRestore(t);
 	run.finish();

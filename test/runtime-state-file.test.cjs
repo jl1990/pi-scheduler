@@ -404,6 +404,34 @@ test("a restored file that others wrote back up to the same revision is noticed 
 	await until(() => h.shown().includes("🔔 restored"), "the restored task fires");
 });
 
+test("restoring a pending wake held across /reload only starts one turn", async (t) => {
+	const shared = await sharedState(t, { tasks: [makeTask({ action: "prompt", prompt: "wake", due: -1000 })] });
+	const first = await shared.open();
+	first.context.isIdle = () => false;
+	await first.start();
+	await until(async () => (await shared.read()).pendingWakes.length === 1, "wake held");
+	await first.settle();
+	const backup = await shared.read();
+	await first.stop("reload");
+
+	const next = await shared.open();
+	let idle = false;
+	next.context.isIdle = () => idle;
+	await next.start("reload");
+	const owner = (await shared.read()).pendingWakes[0].instanceId;
+	assert.notEqual(owner, backup.pendingWakes[0].instanceId);
+	await shared.write(backup);
+	await next.refresh();
+	assert.equal((await shared.read()).pendingWakes[0].instanceId, owner, "the new instance reclaimed the wake");
+	idle = true;
+	await next.events.agent_settled({}, next.context);
+	await until(async () => !(await shared.read()).pendingWakes.length, "wake sent");
+	await next.settle();
+	await next.events.agent_settled({}, next.context);
+	await sleep(20);
+	assert.equal(next.turns().length, 1);
+});
+
 test("a write that lands on a restored file at the same revision arms its tasks", async (t) => {
 	const shared = await sharedState(t, { revision: 41, tasks: [makeTask({ action: "prompt", prompt: "wake", due: -1000 })] });
 	const h = await shared.open();

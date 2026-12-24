@@ -343,7 +343,11 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	function lostClaims(current: ScheduledTask[]): { task: ScheduledTask; claim: ScheduledTask }[] {
 		return [...coordination.liveAttempts.values()].flatMap(({ stateFile, claim, controller }) => {
 			const task = stateFile === STATE_FILE && claim && !controller.signal.aborted && current.find((candidate) => candidate.id === claim.id);
-			return task && task.status === "pending" && task.enabled && !task.runOwner
+			// A peer may have expired the pending backup while this command
+			// was running. Its original deadline only prevents new starts.
+			const expiredDuringRun = task?.status === "expired" && task.expiresAt === claim.expiresAt
+				&& Date.parse(task.expiredAt) >= Date.parse(claim.startedAt);
+			return task && ((task.status === "pending" && task.enabled) || expiredDuringRun) && !task.runOwner
 				&& ["action", "command", "cwd"].every((key) => task[key] === claim[key])
 				&& !task.history?.some((run) => run.attemptId === claim.runAttemptId) ? [{ task, claim }] : [];
 		});
@@ -353,6 +357,10 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	// store calls it at the start of every transaction.
 	function restoreClaims(current: ScheduledTask[]): void {
 		for (const { task, claim } of lostClaims(current)) {
+			if (task.status === "expired") {
+				task.enabled = true;
+				delete task.expiredAt;
+			}
 			for (const key of ["status", "lastStatus", "startedAt", "runAttemptId", "executionRevision"]) task[key] = claim[key];
 			// A copy, so that a change that cannot be saved does not reach the claim.
 			task.runOwner = { ...claim.runOwner };
@@ -804,11 +812,10 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 						expectedNextRun: task.nextRun ?? task.dueAt,
 						occurrence: missedAt.toISOString(),
 					});
-					// An unavailable command lock costs no slot. Try the next task in
-					// this batch before its window closes, keeping waiting prompts' slots.
-					if (claimed === COMMAND_BUSY) {
-						if (next < eligible.length) overdue.push(eligible[next++]);
-					} else if (claimed) limits.remaining--;
+					// A lock or a competing claim leaves this slot free. Try each
+					// remaining candidate at most once, preserving reserved prompts.
+					if (claimed === true) limits.remaining--;
+					else if (next < eligible.length) batch.push(eligible[next++]);
 				}
 			}
 		} finally {
@@ -992,6 +999,9 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		// The periodic refresh also expires old wakes nobody here can recover,
 		// such as one of a session that is not opened again.
 		if (!snapshot.some(wake => available(wake) || expirable(wake))) return;
+		// A restore can put a wake we already hold back under an old owner.
+		// Reclaim it on disk, but do not queue it again, even if it drains during the write.
+		const queued = new Set(heldWakes.map(wake => wake.attemptId));
 		// Recheck under the shared lock. Only the winning process queues these
 		// records, and another process may take over if it exits before ack.
 		const { result: claimed } = await store.transact((current: ScheduledTask[], wakes: PendingWake[]) => {
@@ -1010,6 +1020,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			return;
 		}
 		for (const wake of claimed) {
+			if (queued.has(wake.attemptId)) continue;
 			// 0.11.1 saved command output with its control codes.
 			enqueueHeldWake(wake.action === "shell" ? { ...wake, content: plainText(wake.content) } : wake, ctx, generation);
 		}

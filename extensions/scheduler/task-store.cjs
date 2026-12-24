@@ -1,8 +1,8 @@
 "use strict";
 
-const { mkdir, readFile, realpath, rename, rm, stat, writeFile } = require("node:fs/promises");
+const { lstat, mkdir, readFile, realpath, rename, rm, stat, writeFile } = require("node:fs/promises");
 const { homedir, tmpdir } = require("node:os");
-const { basename, dirname, join, resolve, sep } = require("node:path");
+const { basename, dirname, join, relative, resolve, sep } = require("node:path");
 const { createHash, randomUUID } = require("node:crypto");
 const { createRequire } = require("node:module");
 const lockfile = require("proper-lockfile");
@@ -198,17 +198,32 @@ function createTaskStore(options) {
 		// folder itself would be restored with it.
 		const target = await realpath(folder).catch(() => folder);
 		const real = nameFor(target) + "-real";
-		// The parent may be the only shared location. Resolve links above
-		// the state folder so both names collapse to one lock when equivalent.
+		// The parent may be the only shared location. If the folder itself is a link,
+		// its target has another parent. If only a link above it leads there, the two
+		// are one lock: keep the path as written, which follows a switched link.
 		const parent = target === folder ? dirname(folder) : await realpath(dirname(folder));
-		const guards = [...new Set([
+		const elsewhere = join(parent, basename(folder)) !== target;
+		// A link above the state folder can switch both the inner and parent
+		// locks at once. Lock beside the link before starting the command so
+		// a peer with private temp and home directories need not wait for a heartbeat.
+		const linkGuards = [];
+		if (parent !== dirname(folder)) {
+			for (let dir = dirname(folder); dir !== dirname(dir); dir = dirname(dir)) {
+				if ((await lstat(dir)).isSymbolicLink()) {
+					// Peers may reach the same link through different prefixes.
+					linkGuards.push(join(dirname(dir), nameFor(relative(dirname(dir), folder)) + "-link"));
+				}
+			}
+		}
+		const guards = [
+			...linkGuards,
 			resolve(tmpdir(), nameFor(folder)),
 			resolve(tmpdir(), real),
-			join(parent, nameFor(basename(folder))),
-			join(dirname(target), nameFor(basename(target))),
+			join(dirname(folder), nameFor(basename(folder))),
+			...(elsewhere ? [join(dirname(target), nameFor(basename(target)))] : []),
 			resolve(homedir(), nameFor(folder) + "-home"),
 			resolve(homedir(), real + "-home"),
-		])].filter((file) => !file.startsWith(join(folder, sep)) && !file.startsWith(join(target, sep)));
+		].filter((file) => !file.startsWith(join(folder, sep)) && !file.startsWith(join(target, sep)));
 		const inner = stateFile + ".run-" + identityOf(id);
 		const releases = [];
 		const unlock = async () => {

@@ -292,6 +292,18 @@ test("PM after the date belongs to the time in front of it", () => {
 	}
 });
 
+test("a date or tomorrow cannot silently drop a clock time into the payload", () => {
+	const parsed = core.splitScheduleCommand("Dec 25 2027 8:3 call", NOW);
+	assert.equal(parsed.payload, "call");
+	assert.equal(core.parseWhen(parsed.schedule, NOW).dueAtMs, local(2027, 11, 25, 8, 3));
+	for (const text of ["Dec 25 2027 25:3", "tomorrow 10:00Z", "tomorrow at 25:00", "tomorrow 9:3", "tomorrow 10:00+02:00", "tomorrow 13pm"]) {
+		assert.throws(() => core.splitScheduleCommand(text + " call", NOW), /put '::' before the payload/, text);
+	}
+	assert.equal(core.splitScheduleCommand("tomorrow :: 10:00Z call", NOW).payload, "10:00Z call");
+	assert.equal(core.splitScheduleCommand("tomorrow at work call", NOW).payload, "at work call");
+	assert.equal(core.splitScheduleCommand("tomorrow 10:00 8:3 score", NOW).payload, "8:3 score");
+});
+
 test("a part of the time that cannot be read is an error, not the start of the payload", () => {
 	for (const text of [
 		"2027-12-25 5 p.m. call mom", "Dec 2027 5 p.m. sync", "Dec 2027 5 p. m. sync", "10:00 p.m., sync", "tomorrow 5 PM, sync", "2027-12-25T12:30 a.m. sync",

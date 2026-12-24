@@ -170,6 +170,46 @@ test("replacing tasks.json cannot start a second copy of a live command or block
 	}
 });
 
+test("switching a symlink to the parent keeps one command running across separate homes and temporary directories", async () => {
+	const h = await createMultiprocessHarness(ROOT);
+	const link = path.join(h.dir, "current");
+	const statePath = path.join(link, "scheduler", "tasks.json");
+	const finish = path.join(h.dir, "finish");
+	const owner = h.worker("owner", { statePath });
+	const peer = h.worker("peer", {
+		statePath,
+		tmp: await fs.mkdtemp(path.join(h.dir, "peer-tmp-")),
+		home: await fs.mkdtemp(path.join(h.dir, "peer-home-")),
+	});
+	try {
+		await fs.symlink(path.dirname(h.stateFile), link, "dir");
+		await owner.call("start");
+		await owner.call("schedule", {
+			action: "shell", schedule: "0.5s", scope: "global", wakeOn: "never",
+			command: `${shellCommand(h.markerFile)}; until test -f ${shQuote(finish)}; do sleep 0.05; done`,
+		});
+		const backup = await owner.call("tasks");
+		assert.equal(backup.tasks[0].status, "pending");
+		await waitFor(() => fs.readFile(h.markerFile, "utf8").catch(() => ""), "the command started");
+		const replacement = path.join(h.dir, "restored");
+		await fs.mkdir(path.join(replacement, "scheduler"), { recursive: true });
+		await fs.writeFile(path.join(replacement, "scheduler", "tasks.json"), JSON.stringify(backup));
+		await fs.symlink(replacement, link + ".new", "dir");
+		await fs.rename(link + ".new", link);
+		await peer.call("start");
+		await waitFor(async () => (await peer.call("tasks")).tasks[0].status === "running", "restored task claimed");
+		assert.equal((await peer.call("tasks")).tasks[0].runOwner.pid, owner.child.pid);
+		await fs.writeFile(finish, "");
+		await waitFor(async () => (await owner.call("tasks")).tasks[0].status === "fired", "command finished");
+		assert.equal(await fs.readFile(h.markerFile, "utf8"), "run\n");
+	} catch (error) {
+		h.crash(owner);
+		h.crash(peer);
+		await Promise.all([owner.exitPromise, peer.exitPromise]);
+		throw error;
+	} finally { await h.close(); }
+});
+
 for (const { name, fresh, ownerReadOnly, peerReadOnly, peerTmp, peerHome, missingTmp, alias, link } of [
 	{ name: "a running peer", fresh: false },
 	{ name: "a fresh peer", fresh: true },

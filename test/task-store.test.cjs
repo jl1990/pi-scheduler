@@ -533,6 +533,51 @@ test("a command stays locked for a peer with another path to the state folder an
 	await release();
 });
 
+test("a command moves its lock in the parent when a link to the parent is switched", async (t) => {
+	const { dir, outside, stateFile, settle } = await commandLock(t);
+	const alias = join(outside, "parent");
+	const other = join(outside, "backup");
+	const folder = join(alias, basename(dir));
+	await symlink(dirname(dir), alias, "dir");
+	const release = await createTaskStore({ stateFile: join(folder, basename(stateFile)) }).tryLockCommand("id");
+	await mkdir(join(other, basename(dir)), { recursive: true });
+	await rm(alias);
+	await symlink(other, alias, "dir");
+	for (const name of ["TMPDIR", "HOME"]) await mkdir(process.env[name] = join(outside, "another-" + name));
+	// The peer can arrive before the first heartbeat notices the switch.
+	const peer = createTaskStore({ stateFile: join(folder, basename(stateFile)) });
+	assert.equal(await peer.tryLockCommand("id"), undefined);
+	t.mock.timers.tick(2000);
+	await settle(async () => (await readdir(folder)).length === 1 && (await readdir(other)).length === 2, "it takes both locks in the new place");
+	await rm(folder, { recursive: true });
+	await mkdir(folder);
+	assert.equal(await peer.tryLockCommand("id"), undefined);
+	await release();
+	await (await peer.tryLockCommand("id"))();
+	assert.deepEqual(await readdir(other), [basename(dir)]);
+});
+
+test("switching a link above the parent still protects a peer with a different path prefix", async (t) => {
+	const { dir, outside } = await commandLock(t);
+	const alias = join(outside, "current");
+	const stateFile = join(alias, "nested", "state", "tasks.json");
+	const backup = join(outside, "backup");
+	const prefix = join(dir, "shared");
+	await symlink(outside, prefix, "dir");
+	const peerPath = join(prefix, "current", "nested", "state", "tasks.json");
+	for (const root of [dir, backup]) await mkdir(join(root, "nested", "state"), { recursive: true });
+	await symlink(dir, alias, "dir");
+	const release = await createTaskStore({ stateFile }).tryLockCommand("id");
+	try {
+		await rm(alias);
+		await symlink(backup, alias, "dir");
+		for (const name of ["TMPDIR", "HOME"]) await mkdir(process.env[name] = join(outside, "another-" + name));
+		assert.equal(await createTaskStore({ stateFile: peerPath }).tryLockCommand("id"), undefined);
+	} finally {
+		await release();
+	}
+});
+
 test("an alias to the parent does not make a command compete with its own lock", async (t) => {
 	const { dir, outside, stateFile } = await commandLock(t);
 	const alias = join(outside, "parent");

@@ -213,7 +213,7 @@ const SPACED_MONTH_DAY = "(?:0?[1-9]|1[0-2]) (?:0?[1-9]|[12]\\d|3[01])";
 const NUMERIC_DATE = `\\d{4} ${SPACED_MONTH_DAY}|${SPACED_MONTH_DAY} \\d{4}|`
 	+ "\\d{4}([-/.])\\d{1,2}\\1\\d{1,2}|\\d{1,2}([-/.])\\d{1,2}\\2\\d{4}|\\d{1,2}([-/])\\d{1,2}\\3\\d{2}";
 const LEADING_DATE = new RegExp(`^(?:on )?(?:${WEEKDAY},? )?(?:the )?(?:(?:${NUMERIC_DATE}|${MONTH_DAY})(?![\\d:])|${DAY_MONTH})`, "i");
-const LEADING_TIME = /^(?:at )?\d{1,2}(?::\d{2}|\s*[ap](?:m|\. ?m)\b)/i;
+const LEADING_TIME = /^(?:at )?\d{1,2}(?::\d{1,2}|\s*[ap](?:m|\. ?m)\b)/i;
 
 // What a payload starts with when "9.30am::standup" or "at noon::lunch" was meant
 // as a time that cannot be read, not as part of a command like "cargo test foo::bar".
@@ -259,7 +259,7 @@ function writtenDate(input) {
 	const date = text
 		.replace(ZONE_OFFSET, "$1")
 		// In "10:00 2027-12-25 PM" the number before PM is the day.
-		.replace(/:\d/.test(text) ? /\d{1,2}(?::\d{2})+(?:\.\d+)?/g : /(?<!\d)\d{1,2}\s*(?=[ap]m)/g, " ");
+		.replace(/:\d/.test(text) ? /\d{1,2}(?::\d{1,2})+(?:\.\d+)?/g : /(?<!\d)\d{1,2}\s*(?=[ap]m)/g, " ");
 	let written;
 	const month = MONTHS.findIndex((name) => words.some((word) => word.startsWith(name))) + 1;
 	const yearMonth = /(?<!\d)(\d{4})-(\d{1,2})(?![-/.\d])/.exec(date);
@@ -575,7 +575,7 @@ function splitScheduleCommand(args, nowValue = new Date()) {
 		// In "Dec 2027 5 PM pay rent" the hour would otherwise be the day.
 		const [hour] = (LEADING_AM_PM.test(start) && / (?:0?[1-9]|1[0-2])$/.exec(bestMatch.schedule)) || [];
 		const [time] = hour ? [`${hour.trim()} ${words[0]}`] : LEADING_TIME.exec(unshifted) ?? [];
-		if (kind === "absolute" && time && !/:\d|\d\s*[ap]m\b/i.test(bestMatch.schedule)) {
+		if (time && (/^tomorrow$/i.test(bestMatch.schedule) || (kind === "absolute" && !/:\d|\d\s*[ap]m\b/i.test(bestMatch.schedule)))) {
 			throw new Error(`The date "${hour ? bestMatch.schedule.slice(0, -hour.length) : bestMatch.schedule}" is followed by the time ${time}; put '::' before the payload, and write the time as in YYYY-MM-DD HH:MM`);
 		}
 		return bestMatch;
