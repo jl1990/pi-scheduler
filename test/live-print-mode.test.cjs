@@ -94,8 +94,8 @@ test("real Pi: pi -p --continue answers the question and leaves the follow-ups t
 	assert.deepEqual(host.requests, [["FIRST", "QUESTION"], ["FIRST", "QUESTION", "SECOND QUESTION"]]);
 	const { tasks: [followUp, prompt], pendingWakes } = host.state();
 	assert.deepEqual(followUp.history.map((run) => [run.outcome.status, run.wakeDisposition]), [["interrupted", "pending"]]);
-	assert.deepEqual(prompt.history.map((run) => [run.outcome.status, run.wakeDisposition]), [["success", "pending"]]);
-	assert.equal(pendingWakes.length, 1);
+	assert.deepEqual([prompt.status, prompt.runCount], ["pending", 0], "the next session runs it");
+	assert.equal(pendingWakes.length, 0);
 });
 
 for (const mode of [["-p"], ["--mode", "json"]]) {

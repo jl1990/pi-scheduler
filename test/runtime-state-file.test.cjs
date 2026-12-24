@@ -16,17 +16,12 @@ const HOUR = 60 * 60_000;
 const messages = (tasks) => Array.from(tasks, (task) => task.message);
 
 // A wall clock that can jump while timers, which are monotonic, do not notice.
-function clock(state = { offset: 0 }) {
+function clock() {
+	const state = { offset: 0 };
 	state.Date = class extends Date {
 		constructor(...args) { super(...(args.length ? args : [Date.now() + state.offset])); }
 		static now() { return Date.now() + state.offset; }
 	};
-	return state;
-}
-
-// performance.now() of a scheduler, for limits that the wall clock must not move.
-function monotonic(state = { offset: 0 }) {
-	state.performance = { now: () => performance.now() + state.offset };
 	return state;
 }
 
@@ -238,361 +233,38 @@ test("the refresh leaves an overdue task that is already running alone", async (
 	assert.equal(runs, 1);
 });
 
-// Another Pi runs the task, and the state from before its claim is restored.
-async function restoredWhileOtherRuns(t, { due = -1000, env, sandbox, ...input } = {}) {
-	const time = monotonic();
+// The Pi that runs a command holds its lock, so another one waits for it.
+for (const back of [0, 1, 30]) test(`a command of a state restored ${back} revisions back is not run while another Pi runs it`, async (t) => {
 	const runs = [];
-	const updatedAt = new Date(Date.now() - 60_000).toISOString();
-	// Only the backup is old. Backdating the initial file would simulate an
-	// extra restore before the other process even gets its first claim.
-	const shared = await sharedState(t, { revision: 40, tasks: [makeTask({ action: "shell", command: "slow", scope: "global", due, ...input })] });
-	const backup = { ...await shared.read(), updatedAt };
+	const shared = await sharedState(t, { revision: 40, tasks: [makeTask({ action: "shell", command: "slow", scope: "global", due: -1000 })] });
+	const backup = await shared.read();
+	const release = await shared.store.tryLockCommand(backup.tasks[0].id);
 	const claim = () => shared.store.transact((tasks) => {
 		core.markScheduledTaskRunning(tasks, tasks[0].id, new Date(), { runOwner: { pid: process.ppid, attemptId: "other" } });
 	});
 	await claim();
-	const open = () => shared.open({
-		env, exec: async (_shell, [, command]) => { runs.push(command); return { code: 0, stdout: "", stderr: "" }; },
-		sandbox: { performance: time.performance, ...sandbox },
-	});
-	const h = await open();
-	await h.start();
-	return { shared, h, open, time, runs, backup, claim, restore: () => shared.write(backup) };
-}
-
-async function assertHeld({ shared, time, runs }, h) {
-	await sleep(50);
-	const { revision } = await shared.read();
-	time.offset += 9000;
-	await h.refresh();
-	await sleep(50);
-	assert.deepEqual(runs, [], "it waits for the owner to claim the task again");
-	assert.equal((await shared.read()).revision, revision, "without writing");
-}
-
-async function assertRunsAfterwards({ time, runs }, h) {
-	time.offset += 1500;
-	await h.refresh();
-	await until(() => runs.length > 0, "run after the wait");
-	await h.settle();
-	assert.deepEqual(runs, ["slow"]);
-}
-
-for (const back of [0, 1, 30]) test(`a command of a state restored ${back} revisions back waits until another Pi could claim it again`, async (t) => {
-	const x = await restoredWhileOtherRuns(t);
-	await x.shared.write({ ...x.backup, revision: (await x.shared.read()).revision - back });
-	await x.h.refresh();
-	await assertHeld(x, x.h);
-	await assertRunsAfterwards(x, x.h);
-});
-
-test("a command that its owner claimed again after a restore is not run by another Pi", async (t) => {
-	const x = await restoredWhileOtherRuns(t);
-	await x.restore();
-	await x.h.refresh();
-	await x.claim();
-	x.time.offset += 20_000;
-	await x.h.refresh();
-	await x.h.settle();
-	assert.deepEqual(x.runs, []);
-	assert.equal((await x.shared.read()).tasks[0].runOwner.attemptId, "other");
-});
-
-for (const type of ["once", "cron"]) test(`a ${type} claim that is the first to see the restored state is not made, and not lost either`, async (t) => {
-	const { armed, Cron } = crons();
-	const x = await restoredWhileOtherRuns(t, { type, ...(type === "cron" && { schedule: "0 0 * * * *" }), sandbox: { Cron }, env: { PI_SCHEDULER_CATCHUP_MAX: "0" } });
-	// It is about to run the task when the other Pi claims it, and the claim is lost.
-	await x.shared.store.transact((tasks) => { tasks[0] = { ...x.backup.tasks[0], nextRun: new Date(Date.now() + 300).toISOString() }; });
-	await x.h.refresh();
-	await x.restore();
-	if (type === "cron") [...armed][0].fire();
-	else await sleep(300);
-	await until(async () => (await x.shared.read()).revision === 41, "it tried to claim it");
-	await assertHeld(x, x.h);
-	await assertRunsAfterwards(x, x.h);
-});
-
-test("a restore just before /reload is noticed by the next instance", async (t) => {
-	const x = await restoredWhileOtherRuns(t);
-	await x.restore();
-	await x.h.stop("reload");
-	const next = await x.open();
-	await next.start("reload");
-	await assertHeld(x, next);
-	await assertRunsAfterwards(x, next);
-});
-
-for (const [what, age, held] of [["was just restored", 60_000, true], ["another Pi just wrote", 0, false]]) {
-	test(`a Pi that starts on a state file that ${what} ${held ? "waits" : "does not wait"} with its commands`, async (t) => {
-		const time = monotonic();
-		const runs = [];
-		const shared = await sharedState(t, {
-			updatedAt: new Date(Date.now() - age).toISOString(),
-			tasks: [makeTask({ action: "shell", command: "slow", scope: "global", due: -1000 })],
-		});
-		const h = await shared.open({ exec: async () => { runs.push("slow"); return { code: 0, stdout: "", stderr: "" }; }, sandbox: { performance: time.performance } });
-		await h.start();
-		if (held) await assertHeld({ shared, time, runs }, h);
-		await assertRunsAfterwards({ time, runs }, h);
-	});
-}
-
-test("a fresh Pi waits even when another Pi already saved the restored backup at startup", async (t) => {
-	const x = await restoredWhileOtherRuns(t);
-	await x.restore();
-	// Each Pi starts with no memory of the file. Only the owner knows it is running.
-	const freshPi = () => x.shared.open({
-		modules: { "./scheduler-coordination.cjs": () => ({ seenStates: new Map(), liveAttempts: new Map() }) },
-		sandbox: { performance: x.time.performance },
-		exec: async (_shell, [, command]) => { x.runs.push(command); return { code: 0, stdout: "", stderr: "" }; },
-	});
-	const second = await freshPi();
-	await second.start();
-	assert.notEqual((await x.shared.read()).updatedAt, x.backup.updatedAt);
-	const third = await freshPi();
-	await third.start();
-	await assertHeld(x, third);
-	await x.claim();
-	x.time.offset += 20_000;
-	for (const pi of [second, third]) {
-		await pi.refresh();
-		await pi.settle();
-	}
-	assert.deepEqual(x.runs, []);
-	assert.equal((await x.shared.read()).tasks[0].runOwner.attemptId, "other");
-});
-
-test("a Pi that starts long after a state file was restored does not wait with its commands", async (t) => {
-	const time = clock();
-	const runs = [];
-	const shared = await sharedState(t, { updatedAt: "2026-01-01T00:00:00.000Z", tasks: [makeTask({ action: "shell", command: "slow", scope: "global", due: -1000 })] });
-	time.offset = 11_000;
-	const h = await shared.open({ exec: async () => { runs.push("slow"); return { code: 0, stdout: "", stderr: "" }; }, sandbox: { Date: time.Date } });
-	await h.start();
-	await until(() => runs.length > 0, "run");
-});
-
-test("a state file that was missing for a while also counts as restored", async (t) => {
-	const x = await restoredWhileOtherRuns(t);
-	await fs.rm(x.shared.file);
-	await x.h.refresh();
-	await x.restore();
-	await x.h.refresh();
-	await assertHeld(x, x.h);
-	await assertRunsAfterwards(x, x.h);
-});
-
-test("a restored state that another Pi has already saved again also counts as restored", async (t) => {
-	const x = await restoredWhileOtherRuns(t);
-	await x.shared.write({ ...x.backup, revision: 30 });
-	await x.shared.store.transact(() => {});
-	await x.h.refresh();
-	await assertHeld(x, x.h);
-	await assertRunsAfterwards(x, x.h);
-});
-
-for (const saved of [false, true]) test(`a newer backup that replaces an older one also counts as restored: ${saved ? "saved" : "not saved"} in between`, async (t) => {
-	const x = await restoredWhileOtherRuns(t);
-	const date = (ago) => new Date(Date.now() - ago).toISOString();
-	await x.shared.write({ revision: 20, updatedAt: date(90_000) });
-	await x.h.refresh();
-	if (saved) await x.shared.store.transact(() => {});
-	await x.h.refresh();
-	x.time.offset += 11_000;
-	await x.shared.write({ ...x.backup, revision: 30, updatedAt: date(60_000) });
-	await x.h.refresh();
-	await assertHeld(x, x.h);
-	await assertRunsAfterwards(x, x.h);
-});
-
-for (const middle of [22, 30]) test(`successively newer backups (20, ${middle}, 40) still give the owner time to reclaim`, async (t) => {
-	const x = await restoredWhileOtherRuns(t);
-	for (const revision of [20, middle]) {
-		await x.shared.write({ revision, updatedAt: new Date(Date.now() - (60 - revision) * 3000).toISOString() });
-		await x.h.refresh();
-		x.time.offset += 11_000;
-	}
-	await x.restore();
-	await x.h.refresh();
-	await assertHeld(x, x.h);
-	await assertRunsAfterwards(x, x.h);
-});
-
-test("a running Pi sees a restore even if it missed the backup and its revision increased", async (t) => {
-	const shared = await sharedState(t, { revision: 30 });
-	const time = monotonic();
-	const runs = [];
-	const h = await shared.open({
-		sandbox: { performance: time.performance },
-		exec: async (_shell, [, command]) => { runs.push(command); return { code: 0, stdout: "", stderr: "" }; },
-	});
-	await h.start();
-	// Another Pi saved the backup, claimed the command and is still running
-	// it. A third Pi has already rewritten the restored file before our tick.
-	await shared.write({
-		revision: 40, updatedAt: new Date(Date.now() - 60_000).toISOString(),
-		tasks: [makeTask({ action: "shell", command: "slow", scope: "global", due: -1000 })],
-	});
-	await shared.store.transact(() => {});
-	await h.refresh();
-	await assertHeld({ shared, time, runs }, h);
-	await shared.store.transact(() => {});
-	await assertRunsAfterwards({ time, runs }, h);
-});
-
-test("a backup that replaces a new state file also counts as restored", async (t) => {
-	const x = await restoredWhileOtherRuns(t);
-	await fs.rm(x.shared.file);
-	await x.shared.store.transact(() => {});
-	await x.h.refresh();
-	x.time.offset += 11_000;
-	// Its revision is higher than that of the new file.
-	await x.restore();
-	await x.h.refresh();
-	await assertHeld(x, x.h);
-	await assertRunsAfterwards(x, x.h);
-});
-
-// The clocks of the disk, and of another computer that saves there, can differ.
-// Its first save after a restore can look like another one, but no later ones.
-// A task that runs saves twice, so a refresh can see more than one save at once.
-for (const [when, first] of [["is saved", { revision: 101, ago: 0 }], ["was restored", { revision: 50, ago: 60_000 }]]) for (const saves of [1, 2]) {
-	test(`commands do not wait again and again because of the date of what others save after a state ${when}: ${saves} at once`, async (t) => {
-		const time = monotonic();
-		const runs = [];
-		const shared = await sharedState(t, { revision: 99 });
-		const save = (revision, ago, tasks) => shared.write({ revision, updatedAt: new Date(Date.now() - ago).toISOString(), tasks });
-		const h = await shared.open({ exec: async () => { runs.push("slow"); return { code: 0, stdout: "", stderr: "" }; }, sandbox: { performance: time.performance } });
-		await h.start();
-		await save(first.revision, first.ago);
-		await h.refresh();
-		time.offset += 11_000;
-		await save(first.revision + saves, first.ago + 8_000);
-		await h.refresh();
-		time.offset += 11_000;
-		await save(first.revision + 2 * saves, first.ago + 16_000, [makeTask({ action: "shell", command: "slow", scope: "global", due: -1000 })]);
-		await h.refresh();
-		await until(() => runs.length > 0, "run");
-	});
-}
-
-for (const saves of [2, 10, 12]) test(`a slow writer cannot hold a command indefinitely with ${saves} saves per refresh`, async (t) => {
-	const time = monotonic();
-	const shared = await sharedState(t, { revision: 199 });
-	const runs = [];
-	const h = await shared.open({
-		sandbox: { performance: time.performance },
-		exec: async () => { runs.push(time.offset); return { code: 0, stdout: "", stderr: "" }; },
-	});
-	await h.start();
-	// With two saves the revision always grows. With more, start from a restore
-	// well below the original revision and let a busy writer advance it.
-	const task = makeTask({ action: "shell", command: "slow", due: -1000 });
-	for (time.offset = 0; time.offset <= 40_000; time.offset += 5000) {
-		const previous = await shared.read();
-		const revision = saves === 2 ? previous.revision + 1 : time.offset === 0 ? 20 : previous.revision + saves;
-		await shared.write({
-			revision, updatedAt: new Date(Date.now() - 2500).toISOString(),
-			tasks: time.offset === 0 ? [task] : previous.tasks,
-		});
-		// The second writer has the disk's clock and saves before our refresh.
-		if (saves === 2) await shared.store.transact(() => {});
-		await h.refresh();
-		await sleep(40);
-		if (runs.length) await h.settle();
-	}
-	assert.equal(runs.length, 1, "the command must run even while the writes continue");
-	assert.ok(runs[0] <= 20_000, "at most one extra refresh after the restore hold");
-});
-
-test("the first state file that another Pi writes does not make commands wait", async (t) => {
-	const runs = [];
-	const shared = await sharedState(t);
-	await fs.rm(shared.file);
 	const h = await shared.open({ exec: async () => { runs.push("slow"); return { code: 0, stdout: "", stderr: "" }; } });
 	await h.start();
-	await shared.store.transact((tasks) => { tasks.push(makeTask({ action: "shell", command: "slow", scope: "global", due: -1000 })); });
+	await shared.write({ ...backup, revision: (await shared.read()).revision - back });
 	await h.refresh();
-	await until(() => runs.length > 0, "run");
-});
-
-// The clock and the time since the start move on together, as they do while Pi runs.
-async function restoredCommands(t, tasks, env) {
-	const time = clock(monotonic());
-	const runs = [];
-	const shared = await sharedState(t, { updatedAt: new Date(Date.now() - 60_000).toISOString(), tasks });
-	const h = await shared.open({
-		env, exec: async (_shell, [, command]) => { runs.push(command); return { code: 0, stdout: "", stderr: "" }; },
-		sandbox: { performance: time.performance, Date: time.Date },
-	});
-	await h.start();
 	await sleep(50);
-	return { h, runs, shared, time };
-}
-
-test("a missed cron command is not lost if its catch-up window closes while it waits, and holds up no other task", async (t) => {
-	const missed = (due, input) => makeTask({ type: "cron", schedule: "0 0 1 1 *", scope: "global", due, ...input });
-	const x = await restoredCommands(t, [
-		missed(-60_000, { action: "shell", command: "newer" }),
-		missed(-3_592_000, { action: "shell", command: "older" }),
-		missed(-3_000_000, { action: "prompt", prompt: "go" }),
-	], { PI_SCHEDULER_CATCHUP_WINDOW_H: "1" });
-	assert.deepEqual(x.runs, []);
-	assert.equal(x.h.turns().length, 1);
-	x.time.offset += 11_000;
-	await x.h.refresh();
-	await until(() => x.runs.length === 2, "both run after the wait");
-	await x.h.settle();
-	assert.deepEqual(x.runs, ["newer", "older"]);
-});
-
-for (const [how, off, on] of [
-	["disabled", ({ h }, id) => h.call("manage_scheduled_task", { action: "disable", id }), ({ h }, id) => h.call("manage_scheduled_task", { action: "enable", id })],
-	["cancelled", ({ h }, id) => h.call("cancel_scheduled_task", { id }), ({ h }, id) => h.call("manage_scheduled_task", { action: "enable", id })],
-	["disabled in a first backup", ({ shared, task }) => shared.write({ revision: 30, tasks: [{ ...task, enabled: false }] }), ({ shared, task }) => shared.write({ revision: 29, tasks: [task] })],
-]) test(`a command that is ${how} and enabled again while it waits still runs`, async (t) => {
-	const task = makeTask({ action: "shell", command: "slow", schedule: "3s", scope: "global", due: -1000 });
-	const x = await restoredCommands(t, [task]);
-	await off({ ...x, task }, task.id);
-	await x.h.refresh();
-	await on({ ...x, task }, task.id);
-	await x.h.refresh();
-	x.time.offset += 11_000;
-	await x.h.refresh();
-	await until(() => x.runs.length > 0, "run");
-	await x.h.settle();
-	assert.equal((await x.shared.read()).tasks[0].status, "fired");
-});
-
-test("a restored command whose deadline passes while it waits does not run", async (t) => {
-	const task = makeTask({ action: "shell", command: "slow", scope: "global", due: -1000 });
-	task.expiresAt = new Date(Date.now() + 8_000).toISOString();
-	const { h, runs, shared, time } = await restoredCommands(t, [task]);
-	time.offset += 11_000;
+	await claim();
+	await release();
 	await h.refresh();
-	await until(async () => (await shared.read()).tasks[0].status === "expired", "expired");
+	await h.settle();
 	assert.deepEqual(runs, []);
+	assert.equal((await shared.read()).tasks[0].runOwner.attemptId, "other");
 });
 
 test("a new command does not wait after the state file was deleted", async (t) => {
-	const x = await restoredWhileOtherRuns(t);
-	await fs.rm(x.shared.file);
-	await x.h.call("schedule_task", { action: "shell", command: "new", schedule: "0.05s" });
-	await until(() => x.runs.length > 0, "run");
-	assert.deepEqual(x.runs, ["new"]);
-});
-
-test("a session that ends while a restored command waits does not run it", async (t) => {
-	const x = await restoredWhileOtherRuns(t);
-	await x.restore();
-	await x.h.refresh();
-	await sleep(50);
-	await x.h.stop();
-	await x.h.settle();
-	x.time.offset += 20_000;
-	await sleep(20);
-	assert.deepEqual(x.runs, []);
-	assert.equal((await x.shared.read()).tasks[0].status, "pending");
+	const runs = [];
+	const shared = await sharedState(t, { revision: 40 });
+	const h = await shared.open({ exec: async (_shell, [, command]) => { runs.push(command); return { code: 0, stdout: "", stderr: "" }; } });
+	await h.start();
+	await fs.rm(shared.file);
+	await h.call("schedule_task", { action: "shell", command: "new", schedule: "0.05s" });
+	await until(() => runs.length > 0, "run");
+	assert.deepEqual(runs, ["new"]);
 });
 
 async function missedWhileRunning(t, { env, tasks = 1, startup = 0 } = {}) {

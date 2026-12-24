@@ -427,15 +427,12 @@ test("a restored state file does not run a command again while an earlier instan
 	assert.equal((await shared.read()).tasks[0].status, "fired");
 });
 
-// A restored command waits until its owner could claim it again. Here that is over at once.
-const NO_WAIT = { performance: { now: () => Infinity } };
-
 // Starts a command and restores the state from before its claim, with changes to the task.
-async function startAndRestore(t, input, change = {}, sandbox = {}) {
+async function startAndRestore(t, input, change = {}) {
 	const shared = await sharedState(t, { revision: 40, tasks: [makeTask({ ...SHELL, scope: "global", ...input })] });
 	const backup = await shared.read();
 	const hooks = {};
-	const { run, first } = await startCommand(shared, { hooks, sandbox });
+	const { run, first } = await startCommand(shared, { hooks });
 	const claimed = (await shared.read()).tasks[0];
 	Object.assign(backup.tasks[0], change);
 	const restore = () => shared.write(backup);
@@ -478,7 +475,7 @@ test("a restored task with the same command counts as run, whatever edits it had
 });
 
 test("a restored task with another command runs after the current one", async (t) => {
-	const { shared, run, first } = await startAndRestore(t, {}, { command: "edited" }, NO_WAIT);
+	const { shared, run, first } = await startAndRestore(t, {}, { command: "edited" });
 	await first.refresh();
 	assert.equal((await shared.read()).tasks[0].status, "pending");
 	run.finish();
@@ -849,7 +846,7 @@ test("a command starts although memory still shows the state from before its cla
 	const shared = await sharedState(t, { revision: 40, tasks: [makeTask({ ...SHELL, due: 300 })] });
 	const run = command();
 	const hooks = {};
-	const h = await shared.open({ exec: run.exec, hooks, sandbox: NO_WAIT });
+	const h = await shared.open({ exec: run.exec, hooks });
 	await h.start();
 	await shared.write({ ...await shared.read(), revision: 3 });
 	// The refresh reads the restored file before the claim. The claim then reads it
@@ -1044,31 +1041,6 @@ test("a missed cron command that is still busy does not hold up the others", asy
 	await until(() => runs.length === 1, "the other one ran");
 	assert.deepEqual(runs, ["other"]);
 	await release();
-	await h.settle();
-});
-
-test("a command that waited for a lock still waits after a restore that also removed the lock", async (t) => {
-	const task = makeTask(SHELL);
-	const shared = await sharedState(t, { revision: 50, tasks: [task] });
-	// Only for the scheduler, because the lock itself is still refreshed.
-	let ahead = 0;
-	const clock = { now: () => performance.now() + ahead };
-	const release = await shared.store.tryLockCommand(task.id);
-	const runs = [];
-	const h = await shared.open({ sandbox: { performance: clock }, exec: counted(runs) });
-	await h.start();
-	await sleep(100);
-	ahead += 11_000;
-	await h.refresh();
-	await sleep(100);
-	await release();
-	await shared.write({ revision: 20, updatedAt: new Date(Date.now() - 60_000).toISOString(), tasks: [task] });
-	await h.refresh();
-	await sleep(100);
-	assert.deepEqual(runs, [], "the owner has time to take its lock again");
-	ahead += 11_000;
-	await h.refresh();
-	await until(() => runs.length === 1, "it ran afterwards");
 	await h.settle();
 });
 

@@ -57,6 +57,52 @@ for (const mode of ["print", "json"]) {
 		assert.equal(next.turns().length, 3);
 	});
 
+	test(`${mode} mode does not use up the prompts of its session`, async (t) => {
+		const input = { type: "interval", schedule: "1h", due: -1000 };
+		const shared = await sharedState(t, { tasks: [
+			makeTask({ ...input, action: "prompt", prompt: "poll" }),
+			makeTask({ ...input, action: "message", message: "turn", triggerTurn: true }),
+			makeTask({ ...input, action: "message", message: "text", triggerTurn: false }),
+			makeTask({ ...input, action: "prompt", prompt: "ends soon", expiresIn: "10s" }),
+		] });
+		for (let run = 1; run <= 2; run++) {
+			const h = await shared.open({ mode });
+			await h.start();
+			await until(async () => (await shared.read()).pendingWakes.length === 1, "the last chance of a task is used");
+			await h.refresh();
+			await sleep(20);
+			await h.stop();
+			const { tasks, pendingWakes } = await shared.read();
+			assert.deepEqual(tasks.map(({ runCount }) => runCount), [0, 0, 1, 1]);
+			assert.equal(pendingWakes.length, 1);
+		}
+		const next = await shared.open();
+		await next.start();
+		await until(async () => {
+			await next.events.agent_settled({}, next.context);
+			return (await shared.read()).tasks.every(({ runCount, runOwner }) => runCount === 1 && !runOwner);
+		}, "run once by the next session");
+		await until(async () => {
+			await next.events.agent_settled({}, next.context);
+			return (await shared.read()).pendingWakes.length === 0;
+		}, "all sent");
+		assert.equal(next.turns().length, 3);
+	});
+
+	test(`${mode} mode catches up a command behind prompts that it cannot run`, async (t) => {
+		const missed = (minutes, input) => makeTask({ type: "cron", schedule: "0 0 0 1 1 *", due: -minutes * 60_000, ...input });
+		const prompts = [1, 2].map((minutes) => missed(minutes, { action: "prompt", prompt: "wait" }));
+		const shared = await sharedState(t, { tasks: [...prompts, missed(3, { message: "behind" })].map((task) => {
+			const at = new Date(task.nextRun);
+			return { ...task, schedule: `${at.getSeconds()} ${at.getMinutes()} ${at.getHours()} * * *` };
+		}) });
+		const h = await shared.open({ mode, env: { PI_SCHEDULER_CATCHUP_MAX: "2" } });
+		await h.start();
+		await until(async () => (await shared.read()).tasks[2].runCount === 1, "caught up");
+		await h.stop();
+		assert.deepEqual((await shared.read()).tasks.map(({ runCount }) => runCount), [0, 0, 1]);
+	});
+
 	test(`${mode} mode does not run or move shared tasks`, async (t) => {
 		const tasks = ["cwd", "global"].flatMap((scope) => [
 			makeTask({ scope, message: `${scope} once`, due: -1000 }),

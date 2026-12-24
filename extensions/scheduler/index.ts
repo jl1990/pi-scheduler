@@ -37,8 +37,6 @@ const RELOADED_LAUNCH_MS = 5 * 60_000;
 const COMMAND_BUSY = Symbol("command busy");
 // More than the time between two refreshes, which check the waiting tasks.
 const CLAIM_BEFORE_DEADLINE_MS = 3 * STATE_REFRESH_INTERVAL_MS;
-// The process that runs a command of a restored state claims it again on a refresh.
-const RESTORED_HOLD_MS = 2 * STATE_REFRESH_INTERVAL_MS;
 const DEFAULT_SHELL_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_STORED_OUTPUT_CHARS = 12_000;
 const MAX_PROMPT_OUTPUT_CHARS = 18_000;
@@ -47,8 +45,6 @@ type ScheduledTask = Record<string, any>;
 type TimerHandle =
 	| { kind: "timeout"; handle: NodeJS.Timeout }
 	| { kind: "cron"; handle: Cron };
-
-type SeenState = { tasks: ScheduledTask[]; revision: number; identity: string; savedAt?: number; restoredAt?: number };
 
 type PendingWake = {
 	taskId: string;
@@ -318,9 +314,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 
 	// Stops the commands of this process that the state no longer lets run. The
 	// store calls it with every state it sees, in order.
-	function followAttempts(state: SeenState): void {
-		noticeRestore(state);
-		const { tasks: current, revision } = state;
+	function followAttempts({ tasks: current, revision }: { tasks: ScheduledTask[]; revision: number }): void {
 		for (const [attemptId, attempt] of coordination.liveAttempts) {
 			if (attempt.stateFile !== STATE_FILE || attempt.finished) continue;
 			const task = current.find((candidate) => candidate.id === attempt.taskId);
@@ -341,40 +335,6 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			if (ended) attempt.controller.abort();
 			else attempt.listedAt = undefined;
 		}
-	}
-
-	// Revisions only grow, so a state with an older one was restored. After that, or
-	// if the file was deleted, they go on from a lower one. Up to the highest one from
-	// before, a further backup is told by its date. Later the date does not count,
-	// because another computer that saves here can have another clock. After a missing
-	// file, or in a process that starts, the store can tell by the file.
-	function noticeRestore({ revision, identity, savedAt, restoredAt }: SeenState): void {
-		const seen = coordination.seenStates.get(STATE_FILE);
-		// Several newer backups can all predate the original. If the date
-		// keeps moving backwards as the revision grows, allow for clock skew.
-		const backdated = revision <= seen?.highest && savedAt! < seen.latest
-			&& !(seen.savedAt < seen.latest && savedAt! <= seen.savedAt);
-		const rollback = seen?.identity && revision <= seen.revision;
-		const recent = restoredAt !== undefined && restoredAt !== seen?.restoredAt
-			&& Date.now() - restoredAt < RESTORED_HOLD_MS
-			&& (!seen?.identity || savedAt! >= restoredAt);
-		const now = performance.now();
-		// A clock behind the disk can make each successive save look restored.
-		// Give the owner one grace period per burst, regardless of write count.
-		// A rollback is unambiguous and always starts a new grace period.
-		const changed = identity && identity !== seen?.identity;
-		const suspect = changed && (backdated || recent);
-		const restored = changed && (rollback || (suspect && now >= (seen?.quietAfter ?? 0)));
-		const holdUntil = restored ? now + RESTORED_HOLD_MS : seen?.holdUntil ?? 0;
-		const quietAfter = suspect ? now + RESTORED_HOLD_MS : seen?.quietAfter;
-		const highest = Math.max(revision, seen?.highest ?? 0);
-		const latest = Math.max(savedAt || 0, seen?.latest ?? 0);
-		coordination.seenStates.set(STATE_FILE, { revision, highest, latest, identity, savedAt, restoredAt, holdUntil, quietAfter });
-	}
-
-	// Another process may be running a command that a restored state lists as pending.
-	function isHeldAfterRestore(deadline = Infinity): boolean {
-		return performance.now() < Math.min(deadline, coordination.seenStates.get(STATE_FILE).holdUntil);
 	}
 
 	// The commands of this process that a restored state lists as pending again,
@@ -499,7 +459,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	}
 
 	function isTurnBlocked(ctx: ExtensionContext): boolean {
-		return isLaunching(ctx.sessionManager) || isHeldForPrompt(ctx.sessionManager);
+		return isSingleShot(ctx) || isLaunching(ctx.sessionManager) || isHeldForPrompt(ctx.sessionManager);
 	}
 
 	function recheckWaitingTasks(): void {
@@ -509,9 +469,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	// A task that only starts a turn is not claimed until the turn can start. If
 	// the session ends first, the task is still pending for the next one. Without
 	// a later chance to run, it is claimed when due and its wake waits instead.
-	// A command does not start a turn, but it waits after a restore.
-	function mustWait(task: ScheduledTask | undefined, ctx: ExtensionContext, deadline = Infinity): boolean {
-		if (task?.action === "shell") return isHeldAfterRestore(deadline);
+	function mustWait(task: ScheduledTask | undefined, ctx: ExtensionContext): boolean {
 		if (!task || !isTurnBlocked(ctx)) return false;
 		if (task.action !== "prompt" && !(task.action === "message" && task.triggerTurn !== false)) return false;
 		if (task.expiresAt && Date.parse(task.expiresAt) - Date.now() < CLAIM_BEFORE_DEADLINE_MS) return false;
@@ -794,6 +752,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		if (limits.running || !limits.remaining) return;
 		const now = new Date();
 		const candidates = tasks.filter((task) => taskRunsHere(task, ctx) && !isFiring(task.id)
+			// The turn of a single-shot session never comes.
+			&& !(isSingleShot(ctx) && mustWait(task, ctx))
 			// Cron tasks always have nextRun; dueAt covers state from older releases.
 			/* node:coverage ignore next */
 			&& Date.parse(task.nextRun ?? task.dueAt) <= now.getTime() - minOverdueMs);
@@ -809,11 +769,10 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		const waiting = [];
 		const overdue = [];
 		for (const entry of selected) {
-			if (entry.task.action !== "shell" && mustWait(entry.task, ctx)) waiting.push(entry);
+			if (mustWait(entry.task, ctx)) waiting.push(entry);
 			else overdue.push(entry);
 		}
 		limits.waiting = new Set(waiting.map(({ task }: any) => task.id));
-		if (isHeldAfterRestore()) overdue.sort((a: any, b: any) => Number(a.task.action === "shell") - Number(b.task.action === "shell"));
 		if (overdue.length === 0 || !isSessionActive(ctx, generation)) return;
 
 		// One that finds its command still running is selected again on each refresh.
@@ -834,7 +793,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 				for (const entry of batch) {
 					if (!isSessionActive(ctx, generation)) return;
 					const { task, missedAt } = entry;
-					if (task.action !== "shell" && mustWait(task, ctx)) {
+					if (mustWait(task, ctx)) {
 						limits.waiting.add(task.id);
 						if (batch === overdue) waiting.push(entry);
 						continue;
@@ -975,7 +934,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 	// Pi looks idle while it prepares the user's prompt, but a turn started then
 	// makes it reject the user's text.
 	function canStartTurn(ctx: ExtensionContext): boolean {
-		return ctx.isIdle() && !isTurnBlocked(ctx) && !isSingleShot(ctx);
+		return ctx.isIdle() && !isTurnBlocked(ctx);
 	}
 
 	function canDeliverWakeNow(ctx: ExtensionContext, duringDrain = false): boolean {
@@ -1328,19 +1287,12 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 		try {
 			// Completion can outlive this context. Capture values before any await.
 			fallbackCwd = ctx.cwd;
-			// Even repeated restores cannot postpone this attempt forever.
-			// The command lease still prevents overlap after the grace period.
-			let deadline = performance.now() + RESTORED_HOLD_MS;
-			const shouldWait = () => isSessionActive(ctx, generation)
-				&& mustWait(tasks.find((item) => item.id === taskId), ctx, deadline);
 			// Claim under the shared state lock. Other Pi processes may have armed the
 			// same cwd/global task, but only one can transition it to running.
 			const claim = () => transactTasks(async (current) => {
 				const candidate = current.find((item) => item.id === taskId);
 				if (!candidate || candidate.enabled === false || candidate.status !== "pending" || candidate.runOwner?.stopRequested === true) return undefined;
 				if (!taskRunsHere(candidate, ctx)) return undefined;
-				// This transaction can be the first to see a restored state.
-				if (candidate.action === "shell" && isHeldAfterRestore(deadline)) return undefined;
 				// Pending tasks always have nextRun; dueAt and the empty string cover older state.
 				/* node:coverage ignore next */
 				const persistedNextRun = candidate.nextRun ?? candidate.dueAt;
@@ -1374,7 +1326,7 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 			});
 			let busy: boolean;
 			do {
-				while (shouldWait()) await nextRecheck();
+				while (isSessionActive(ctx, generation) && mustWait(tasks.find((item) => item.id === taskId), ctx)) await nextRecheck();
 				if (!isSessionActive(ctx, generation)) return false;
 				busy = false;
 				try {
@@ -1397,10 +1349,8 @@ export default function schedulerExtension(pi: ExtensionAPI) {
 					if (claimOptions) return COMMAND_BUSY;
 					if (!isSessionActive(ctx, generation)) return false;
 					await nextRecheck();
-					// The lock can disappear in a restore, so its owner needs the time again.
-					deadline = performance.now() + RESTORED_HOLD_MS;
 				}
-			} while (busy || (!task && shouldWait()));
+			} while (busy);
 			if (!task) return false;
 			attempt.claim = task;
 

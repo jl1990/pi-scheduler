@@ -3,6 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
+const os = require("node:os");
 const path = require("node:path");
 const { createMultiprocessHarness } = require("./helpers/multiprocess-harness.cjs");
 
@@ -170,15 +171,16 @@ test("replacing tasks.json cannot start a second copy of a live command or block
 	}
 });
 
-for (const { name, fresh, ownerReadOnly, peerReadOnly, missingTmp } of [
+for (const { name, fresh, ownerReadOnly, peerReadOnly, peerTmp, missingTmp } of [
 	{ name: "a running peer", fresh: false },
 	{ name: "a fresh peer", fresh: true },
-	{ name: "a fresh peer that can write to the parent when the owner cannot", fresh: true, ownerReadOnly: true },
-	{ name: "a fresh peer with a read-only parent and no temporary directory", fresh: true, ownerReadOnly: true, peerReadOnly: true, missingTmp: true },
+	{ name: "a fresh peer with another temporary directory", fresh: true, peerTmp: os.tmpdir() },
+	{ name: "a fresh peer that can write to the temporary directory when the owner cannot", fresh: true, ownerReadOnly: ["tmp"] },
+	{ name: "a fresh peer with a read-only parent and no temporary directory", fresh: true, ownerReadOnly: ["parent"], peerReadOnly: ["parent"], missingTmp: true },
 ]) test(`replacing the whole state folder keeps a single command running with ${name}`, async () => {
 	const h = await createMultiprocessHarness(ROOT, { missingTmp });
-	const owner = h.worker("owner", { readOnlyParent: ownerReadOnly });
-	const peer = h.worker("peer", { readOnlyParent: peerReadOnly });
+	const owner = h.worker("owner", { readOnly: ownerReadOnly });
+	const peer = h.worker("peer", { readOnly: peerReadOnly, tmp: peerTmp });
 	const finish = path.join(h.dir, "finish");
 	try {
 		await owner.call("start");

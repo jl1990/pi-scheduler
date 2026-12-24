@@ -43,10 +43,6 @@ function createLockFs(base) {
 	};
 }
 
-// A file whose contents are older than this when they get there was restored or
-// edited. A transaction takes a few milliseconds to write it.
-const MAX_WRITE_MS = 1_000;
-
 /* node:coverage disable */
 function ignoreCleanupError() {}
 /* node:coverage enable */
@@ -114,9 +110,6 @@ function createTaskStore(options) {
 		try {
 			const raw = await readFile(stateFile, "utf8");
 			const parsed = JSON.parse(raw);
-			// The time of the last write or rename; a copy that keeps the dates of a backup changes it too.
-			const changedAt = Math.floor((await stat(stateFile)).ctimeMs);
-			const savedAt = Date.parse(parsed.updatedAt);
 			const pendingWakes = Array.isArray(parsed.pendingWakes) ? parsed.pendingWakes.filter(validWake) : [];
 			// Give undated legacy wakes a full retention period. The next transaction saves the date.
 			for (const wake of pendingWakes) wake.createdAt ??= new Date().toISOString();
@@ -125,11 +118,6 @@ function createTaskStore(options) {
 				pendingWakes,
 				revision: Number.isSafeInteger(parsed.revision) && parsed.revision >= 0 ? parsed.revision : 0,
 				identity: identityOf(raw),
-				savedAt,
-				// A startup transaction rewrites updatedAt before the previous owner
-				// can refresh. Keep the original restore time across those writes.
-				...(changedAt - savedAt > MAX_WRITE_MS ? { restoredAt: changedAt }
-					: Number.isFinite(parsed.restoredAt) && { restoredAt: parsed.restoredAt }),
 			};
 		} catch (error) {
 			if (error?.code === "ENOENT") return { tasks: [], pendingWakes: [], revision: 0, identity: "" };
@@ -137,9 +125,9 @@ function createTaskStore(options) {
 		}
 	}
 
-	async function writeUnlocked({ tasks, pendingWakes, revision, savedAt, restoredAt }, assertLock) {
+	async function writeUnlocked({ tasks, pendingWakes, revision }, assertLock) {
 		await mkdir(dirname(stateFile), { recursive: true, mode: 0o700 });
-		const payload = JSON.stringify({ version: 2, revision, updatedAt: new Date(savedAt).toISOString(), restoredAt, tasks, pendingWakes }, null, 2) + "\n";
+		const payload = JSON.stringify({ version: 2, revision, updatedAt: new Date().toISOString(), tasks, pendingWakes }, null, 2) + "\n";
 		const tmp = `${stateFile}.${process.pid}.${randomUUID()}.tmp`;
 		try {
 			assertLock();
@@ -174,7 +162,7 @@ function createTaskStore(options) {
 			observe(snapshot);
 			const result = await mutator(snapshot.tasks, snapshot.pendingWakes);
 			assertLock();
-			const next = { ...snapshot, revision: snapshot.revision + 1, savedAt: Date.now() };
+			const next = { ...snapshot, revision: snapshot.revision + 1 };
 			const identity = await writeUnlocked(next, assertLock);
 			const committed = { ...next, identity, previousIdentity: snapshot.identity, result };
 			commits.count++;
@@ -188,17 +176,20 @@ function createTaskStore(options) {
 	// across refreshes so a dead owner's lock eventually becomes reclaimable.
 	async function tryLockCommand(id) {
 		// A fresh peer can start before the first heartbeat notices a folder
-		// swap. Take a guard outside that folder first. Keep the original
+		// swap. Take guards outside that folder first: a restore of the folders
+		// above it does not reach the temporary directory, and a peer with another
+		// temporary directory finds the one in the parent. Keep the original
 		// lock for peers using older versions or a different mount path.
 		const path = resolve(stateFile);
 		const folder = dirname(path);
 		const key = identityOf(JSON.stringify([basename(folder), basename(path), id]));
 		const fallback = ".pi-scheduler-run-" + identityOf(JSON.stringify([path, id]));
 		// A fallback in the folder itself would be restored with it.
+		const last = resolve(homedir(), fallback);
 		const guards = [...new Set([
-			join(dirname(folder), ".pi-scheduler-run-" + key),
 			resolve(tmpdir(), fallback),
-			resolve(homedir(), fallback),
+			join(dirname(folder), ".pi-scheduler-run-" + key),
+			last,
 		])].filter((file) => !file.startsWith(join(folder, sep)));
 		const inner = stateFile + ".run-" + identityOf(id);
 		const releases = [];
@@ -209,10 +200,10 @@ function createTaskStore(options) {
 		try {
 			let busy = false;
 			for (const file of guards) {
-				// Permissions can change during a restore. Even after obtaining
-				// the preferred guard, respect any lease at an earlier fallback.
+				// Permissions can change during a restore, so respect a lease in
+				// the home directory even if it is not needed.
 				try {
-					if ((busy || releases.length) && !await guardExists(file)) continue;
+					if (file === last && (busy || releases.length) && !await guardExists(file)) continue;
 					const release = await tryLock(id, file);
 					if (release) releases.push(release);
 					else busy = true;
