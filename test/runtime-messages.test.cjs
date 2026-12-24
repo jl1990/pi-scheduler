@@ -191,3 +191,18 @@ test("a wake that 0.11.1 saved with control codes reaches the agent without them
 	await until(() => h.turns().length === 1, "the wake is sent");
 	assert.deepEqual(h.turns(), ["red"]);
 });
+
+test("the shell output truncation notice counts all omitted characters", async (t) => {
+	const stdout = "x".repeat(12_001);
+	const { h } = await runShell(t, { stdout });
+	const [, head, omitted, tail] = h.turns()[0].match(/(x+)\n\n\[\.\.\. truncated (\d+) characters \.\.\.\]\n\n(x+)/);
+	assert.equal(head.length + Number(omitted) + tail.length, stdout.length);
+});
+
+test("a legacy shell exit code cannot send control sequences to the terminal", async (t) => {
+	const h = await (await sharedState(t)).open();
+	const details = { kind: "shell-wake", code: "1\x1b[2J" };
+	const { text } = h.messageRenderers["scheduled-task"]({ content: "", details }, {}, theme);
+	assert.doesNotMatch(text, CONTROL);
+	assert.match(text, /exit 1/);
+});

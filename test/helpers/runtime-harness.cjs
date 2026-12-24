@@ -1,8 +1,7 @@
 const fs = require('node:fs/promises');
-const { readFileSync } = require('node:fs');
 const path = require('node:path');
-const vm = require('node:vm');
-const { createRequire, stripTypeScriptTypes } = require('node:module');
+const { loadExtension } = require('./load-extension.cjs');
+const { createRequire } = require('node:module');
 const { tmpdir } = require('node:os');
 const { randomUUID } = require('node:crypto');
 
@@ -38,11 +37,6 @@ async function harness(root, exec, sandboxOverrides = {}) {
     if (id !== './scheduler-coordination.cjs') return module;
     return { ...module, runInBackground: (...args) => track(module.runInBackground(...args)) };
   }
-  const source = stripTypeScriptTypes(readFileSync(path.join(root, 'extensions/scheduler/index.ts'), 'utf8'))
-    // Blank imports with spaces of the same length: coverage maps byte offsets
-    // back to the original file, so removing characters shifts every line.
-    .replace(/^import .*;$/gm, (line) => ' '.repeat(line.length))
-    .replace('export default function schedulerExtension', 'function schedulerExtension');
   const events = {}, tools = {}, commands = {}, messageRenderers = {}, wakes = [], messages = [], userMessages = [];
   const context = {
     cwd: root, mode: "tui", hasUI: false, isIdle: () => true,
@@ -86,7 +80,7 @@ async function harness(root, exec, sandboxOverrides = {}) {
       (...args) => track(Promise.resolve().then(() => callback(...args))), delay,
     ),
   };
-  vm.runInNewContext(source + '\nschedulerExtension(pi);', {...sandbox, pi}, {filename: path.join(root, 'extensions/scheduler/index.ts')});
+  loadExtension(path.join(root, 'extensions/scheduler/index.ts'), sandbox)(pi);
   const runtime = {
     events, tools, commands, messageRenderers, wakes, messages, userMessages, stateFile, context,
     // Pi confirms a wake only by emitting message_start when its turn starts.

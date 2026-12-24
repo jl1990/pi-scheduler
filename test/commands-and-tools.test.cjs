@@ -369,6 +369,8 @@ test("commands report non-Error failures by stringifying the thrown value at err
 			["schedule-enable", "x"],
 			["schedule-disable", "x"],
 			["schedule-remove", "x"],
+			["schedules", ""],
+			["schedule-cleanup", ""],
 		]) {
 			notes.length = 0;
 			await runtime.commands[name].handler(args, bad);
@@ -394,4 +396,32 @@ test("adding a prompt to a task that never wakes says so in the reply", async ()
 	} finally {
 		await runtime.close();
 	}
+});
+
+test("commands and tools agree on visible history and cancellation by prefix", async () => {
+	const { runtime, notes, run } = await setup();
+	try {
+		const first = (await mk(runtime)).details.task;
+		const second = (await mk(runtime)).details.task;
+		await run("schedule-cancel", first.id.slice(0, -1));
+		const result = await runtime.call("cancel_scheduled_task", { id: second.id.slice(0, -1) });
+		assert.equal(lastNote(notes).message, result.content[0].text.replace(second.id, first.id));
+		await run("schedules", "history");
+		const listed = await runtime.call("list_scheduled_tasks", { includeHistory: true });
+		const message = runtime.messages.at(-1).message;
+		assert.deepEqual(plain(message.details.tasks), plain(listed.details.tasks));
+		assert.equal(message.content, listed.content[0].text);
+	} finally { await runtime.close(); }
+});
+
+test("the Pi task schema accepts the same choices as the scheduler", async () => {
+	const core = require("../extensions/scheduler/scheduler-core.cjs");
+	const { runtime } = await setup();
+	try {
+		const fields = runtime.tools.schedule_task.parameters.properties;
+		for (const [field, values] of Object.entries({
+			action: core.VALID_ACTIONS, type: core.VALID_TYPES, scope: core.VALID_SCOPES,
+			wakeOn: core.VALID_WAKE_ON, stopOn: core.VALID_STOP_ON,
+		})) assert.deepEqual(plain(fields[field].enum), [...values]);
+	} finally { await runtime.close(); }
 });

@@ -1,16 +1,12 @@
 "use strict";
 
 const fs = require("node:fs/promises");
-const { readFileSync } = require("node:fs");
 const path = require("node:path");
-const vm = require("node:vm");
-const { createRequire, stripTypeScriptTypes } = require("node:module");
+const { loadExtension } = require("./load-extension.cjs");
+const { createRequire } = require("node:module");
 const { randomUUID } = require("node:crypto");
 
 const [root, stateFile, sessionFile] = process.argv.slice(2);
-const source = stripTypeScriptTypes(readFileSync(path.join(root, "extensions/scheduler/index.ts"), "utf8"))
-  .replace(/^import .*;$/gm, (line) => ' '.repeat(line.length))
-  .replace("export default function schedulerExtension", "function schedulerExtension");
 const localRequire = createRequire(path.join(root, "extensions/scheduler/index.ts"));
 // Only this worker sees these places as read-only, even when tests run as root.
 const readOnly = [
@@ -72,7 +68,7 @@ const sandbox = {
   truncateToWidth: (text) => text,
   Type: new Proxy({}, { get: (_, key) => (value) => key === "Object" ? { properties: value } : value }),
 };
-vm.runInNewContext(source + "\nschedulerExtension(pi);", { ...sandbox, pi }, { filename: path.join(root, "extensions/scheduler/index.ts") });
+loadExtension(path.join(root, "extensions/scheduler/index.ts"), sandbox)(pi);
 
 const reply = (id, ok, result) => process.send?.({ id, ok, ...(ok ? { result } : { error: String(result?.message ?? result) }) });
 process.on("message", async (message) => {

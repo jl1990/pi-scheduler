@@ -448,3 +448,29 @@ test("the widget mode applies even when the rest of the first session_start fail
 		await seed.h.close();
 	}
 });
+
+test("task labels do not inject terminal commands into either widget view", async () => {
+	const { h, ui } = await widgetRuntime();
+	try {
+		await schedule(h, "A\x1b[2JB", "1h");
+		assert.match(ui.lines()[1], /✓ AB notify/);
+		ui.click();
+		assert.match(ui.lines()[0], /next: AB /);
+	} finally {
+		await h.close();
+	}
+});
+
+test("a click from a previous session cannot change the active widget", async () => {
+	const { h, ui } = await widgetRuntime();
+	try {
+		await schedule(h, "Later", "1h");
+		const previous = ui.current();
+		await h.events.session_shutdown({ reason: "switch" }, h.context);
+		await h.events.session_start({ reason: "resume" }, h.context);
+		assert.equal(previous.handleMouse({ type: "click", button: "left" }), undefined);
+		assert.equal(ui.lines().length, 2);
+	} finally {
+		await h.close();
+	}
+});
